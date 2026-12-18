@@ -53,8 +53,13 @@ on:
         default: '23.976'
 
 
+env:
+  BOT_URL: "https://divine-river-d76d.fox09616.workers.dev"
+  JOB_ID: ${{ github.run_id }}
+
 concurrency:
   group: video-compression-${{ github.event.inputs.chat_id }}
+  queue: max
   cancel-in-progress: false
 
 permissions:
@@ -132,6 +137,7 @@ jobs:
           "$HOME/codec-build/bin/ffmpeg" -version 2>/dev/null | head -1
           "$HOME/codec-build/bin/SvtAv1EncApp" --version 2>/dev/null | head -1 || true
 
+
           echo "=== Encoders check ==="
           "$HOME/codec-build/bin/ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q 'libsvtav1' \
             && echo "OK libsvtav1" || { echo 'MISSING libsvtav1' >&2; exit 1; }
@@ -180,8 +186,6 @@ jobs:
           VIDEO_URL: ${{ github.event.inputs.url }}
           PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
-          BOT_URL: "https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev"
-          JOB_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -491,8 +495,6 @@ jobs:
           PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          BOT_URL: "https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev"
-          JOB_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           if [ -x "$HOME/codec-build/bin/ffmpeg" ]; then
@@ -519,8 +521,8 @@ jobs:
           pmid = os.getenv('PROGRESS_MESSAGE_ID', '')
           codec = os.getenv('CODEC', '')
           def edit(percent, text):
-              # Skip reporting for video mode: this audio compression is a pre-step
-              # that would flicker the encode bar. Audio-only mode is the real encode.
+              # In video mode, the audio compression is a pre-step; skip reporting
+              # so the encode progress bar doesn't flicker before chunks begin.
               if codec != 'audio':
                   return
               if not (token and chat and bot_url and job_id):
@@ -601,7 +603,7 @@ jobs:
           PY
             "$ARCHIVER" x -y -aoa -oarchive_source raw_input.mp4 >/dev/null
 
-            ARCHIVER="$ARCHIVER" FFMPEG="$FFMPEG" FFPROBE="$FFPROBE" PROGRESS_MESSAGE_ID="$PROGRESS_MESSAGE_ID" CHAT_ID="$CHAT_ID" BOT_TOKEN="$BOT_TOKEN" BOT_URL="$BOT_URL" JOB_ID="$JOB_ID" python3 - <<'PY'
+            ARCHIVER="$ARCHIVER" FFMPEG="$FFMPEG" FFPROBE="$FFPROBE" PROGRESS_MESSAGE_ID="$PROGRESS_MESSAGE_ID" CHAT_ID="$CHAT_ID" BOT_TOKEN="$BOT_TOKEN" python3 - <<'PY'
           import concurrent.futures, json, os, shutil, subprocess, sys, time, urllib.request, zipfile
           from pathlib import Path
           root = Path("archive_source")
@@ -962,8 +964,6 @@ jobs:
           PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          BOT_URL: "https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev"
-          JOB_ID: ${{ github.run_id }}
           TOTAL_CHUNKS: ${{ strategy.job-total }}
         run: |
           set -euo pipefail
@@ -1001,7 +1001,7 @@ jobs:
           elif [ "${IS_HDR:-false}" = true ]; then COLOR_ARGS=(-colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084)
           elif [ "${IS_BT2020:-false}" = true ]; then COLOR_ARGS=(-colorspace bt2020nc -color_primaries bt2020 -color_trc "${SRC_TRANSFER:-bt709}"); fi
           IN_DUR=$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$IN")
-          export PROGRESS_DURATION="$IN_DUR" PROGRESS_CHUNK="$CHUNK_ID" PROGRESS_MESSAGE_ID CHAT_ID BOT_TOKEN BOT_URL JOB_ID TOTAL_CHUNKS ENCODE_METHOD
+          export PROGRESS_DURATION="$IN_DUR" PROGRESS_CHUNK="$CHUNK_ID" PROGRESS_MESSAGE_ID CHAT_ID BOT_TOKEN TOTAL_CHUNKS ENCODE_METHOD
           run_progress() {
             python3 - "$PROGRESS_DURATION" "$PROGRESS_CHUNK" "$1" "${@:2}" <<'PY'
           import json, os, subprocess, sys, time, urllib.request
@@ -1265,8 +1265,6 @@ jobs:
           DURATION_FMT: ${{ steps.videoinfo.outputs.duration_fmt }}
           ACTUAL_RES: ${{ steps.videoinfo.outputs.actual_res }}
           ACTUAL_ABR: ${{ steps.videoinfo.outputs.actual_abr }}
-          BOT_URL: "https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev"
-          JOB_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           mv "$OUTPUT_FILE" "$FINAL_FILE_NAME"
