@@ -25,33 +25,8 @@ const MAX_NAME_LENGTH = 120;
 const MEDIA_EXT_RE =
   /\.(tar\.gz|tar\.bz2|tar\.xz|mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mts|vob|3gp|3g2|ogv|mpeg|mpg|m3u8|mp3|m4a|aac|opus|ogg|oga|wav|flac|wma|amr|ac3|dts|mka|aiff|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso)$/i;
 
-// مراحل تقدم العملية
-const STAGE_ORDER = ["download", "encode", "upload"];
-const STAGE_NAMES = {
-  download: "تحميل الملف",
-  encode: "ضغط الملف",
-  upload: "رفع الملف",
-};
-
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-
-    // نقطة استقبال تقدم العملية من GitHub Actions
-    if (url.pathname === "/progress" && request.method === "POST") {
-      const auth = request.headers.get("X-Auth") || "";
-      if (!env.BOT_TOKEN || !safeEqual(auth, env.BOT_TOKEN)) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      try {
-        const body = await request.json();
-        await handleProgress(env, body);
-      } catch (e) {
-        console.error("progress error:", e?.message, e?.stack);
-      }
-      return new Response("OK", { status: 200 });
-    }
-
     if (request.method !== "POST") {
       return new Response("OK", { status: 200 });
     }
@@ -99,125 +74,10 @@ export default {
 };
 
 // ---------------------------------------------------------------------------
-// معالج تقدم العملية (من GitHub Actions)
-// ---------------------------------------------------------------------------
-
-function makeBar(percent, width = 20) {
-  const pct = Math.max(0, Math.min(100, Number(percent) || 0));
-  const filled = Math.round((pct / 100) * width);
-  return "█".repeat(filled) + "░".repeat(width - filled);
-}
-
-function formatProgressMessage(state) {
-  const lines = ["📊 تقدم العملية", ""];
-  for (let i = 0; i < STAGE_ORDER.length; i++) {
-    const stage = STAGE_ORDER[i];
-    const percent = state.percents[stage] || 0;
-    const isDone = percent >= 100;
-    const isActive = state.current_stage === stage && !isDone;
-    const num = `${i + 1}/3`;
-    const name = STAGE_NAMES[stage];
-
-    if (isDone) {
-      lines.push(`✅ ${num} ${name}`);
-    } else if (isActive) {
-      lines.push(`🔄 ${num} ${name}`);
-      lines.push(`<code>${makeBar(percent)}</code> ${Math.round(percent)}%`);
-      if (stage === "encode" && state.chunks_total > 0 && state.chunks_done >= 0) {
-        lines.push(`🧩 ${state.chunks_done}/${state.chunks_total} جزء`);
-      }
-    } else {
-      lines.push(`⏳ ${num} ${name}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-function determineStage(percents) {
-  if (percents.upload > 0) return "upload";
-  if (percents.encode >= 100) return "upload";
-  if (percents.encode > 0) return "encode";
-  if (percents.download >= 100) return "encode";
-  return "download";
-}
-
-async function handleProgress(env, body) {
-  const { job_id, stage, percent, chunk_id, total_chunks, message_id, chat_id } = body;
-  if (!job_id || !stage) return;
-  if (!STAGE_ORDER.includes(stage)) return;
-
-  // خزّن النسبة
-  if (stage === "encode" && chunk_id !== undefined && chunk_id !== null && chunk_id !== "") {
-    await env.SESSIONS.put(`prog:${job_id}:enc:${chunk_id}`, String(percent), { expirationTtl: 86400 });
-  } else {
-    await env.SESSIONS.put(`prog:${job_id}:${stage}`, String(percent), { expirationTtl: 86400 });
-  }
-
-  // اقرأ كل الحالة
-  const [downloadRaw, encodeRaw, uploadRaw, encList] = await Promise.all([
-    env.SESSIONS.get(`prog:${job_id}:download`),
-    env.SESSIONS.get(`prog:${job_id}:encode`),
-    env.SESSIONS.get(`prog:${job_id}:upload`),
-    env.SESSIONS.list({ prefix: `prog:${job_id}:enc:` }),
-  ]);
-
-  const encValues = await Promise.all(encList.keys.map((k) => env.SESSIONS.get(k.name)));
-  const encPercents = encValues.map(Number).filter((n) => !Number.isNaN(n));
-
-  let encodePercent = 0, chunksTotal = 0, chunksDone = 0;
-  if (encPercents.length > 0) {
-    chunksTotal = Number(total_chunks) || encPercents.length;
-    chunksDone = encPercents.filter((p) => p >= 100).length;
-    encodePercent = Math.min(100, encPercents.reduce((a, b) => a + b, 0) / chunksTotal);
-  } else if (encodeRaw !== null) {
-    encodePercent = Number(encodeRaw) || 0;
-  }
-
-  const percents = {
-    download: Number(downloadRaw) || 0,
-    encode: encodePercent,
-    upload: Number(uploadRaw) || 0,
-  };
-  const current_stage = determineStage(percents);
-
-  // throttle: 5 ثوانٍ بين التحديثات
-  const metaKey = `prog:${job_id}:meta`;
-  const metaRaw = await env.SESSIONS.get(metaKey);
-  const meta = metaRaw ? JSON.parse(metaRaw) : { last_edit: 0, last_stage: "", message_id: "", chat_id: "" };
-  if (message_id) meta.message_id = String(message_id);
-  if (chat_id) meta.chat_id = String(chat_id);
-
-  const now = Date.now();
-  const stageChanged = meta.last_stage !== current_stage;
-  const forced = percent >= 100 || stageChanged;
-  const shouldEdit = forced || (now - meta.last_edit >= 5000);
-
-  if (shouldEdit && meta.message_id && meta.chat_id) {
-    const text = formatProgressMessage({
-      percents,
-      chunks_total: chunksTotal,
-      chunks_done: chunksDone,
-      current_stage,
-    });
-    const result = await sendTelegram(env.BOT_TOKEN, "editMessageText", {
-      chat_id: meta.chat_id,
-      message_id: meta.message_id,
-      text,
-      parse_mode: "HTML",
-    });
-    if (result.ok || (result.description || "").toLowerCase().includes("message is not modified")) {
-      meta.last_edit = now;
-      meta.last_stage = current_stage;
-    }
-  }
-
-  await env.SESSIONS.put(metaKey, JSON.stringify(meta), { expirationTtl: 86400 });
-}
-
-// ---------------------------------------------------------------------------
 // المعالجات الرئيسية
 // ---------------------------------------------------------------------------
 
+// يقبل أي ملف: فيديو، صوت، رسالة صوتية، فيديو دائري، GIF، أرشيف، أو أي مستند.
 function isVideoMessage(message) {
   return Boolean(
     message.video ||
@@ -277,11 +137,12 @@ async function handleVideo(env, cfg, message) {
       preset,
       { message_id: message.message_id, url: "" },
       defaultName,
-      "⏳ جارٍ العمل تلقائياً",
+      "📤 جارٍ إرسال المهمة تلقائياً",
     );
     return;
   }
 
+  // جلسة جديدة نظيفة — لا شيء مضبوط مسبقاً
   await setSession(env, chatId, {
     message_id: message.message_id,
     url: "",
@@ -320,7 +181,7 @@ async function handleText(env, cfg, message) {
         preset,
         { message_id: "", url: text },
         linkInfo.name || "video",
-        "⏳ جارٍ العمل على الرابط تلقائياً",
+        "📤 جارٍ معالجة الرابط تلقائياً",
       );
     } else {
       await setSession(env, chatId, {
@@ -419,6 +280,7 @@ async function handleText(env, cfg, message) {
     return;
   }
 
+  // ============ سرعة AV1 ============
   if (session.awaiting_preset) {
     const codec = session.codec || "av1";
     if (!isValidPreset(codec, text)) {
@@ -434,6 +296,7 @@ async function handleText(env, cfg, message) {
     return;
   }
 
+  // ============ القيمة (CRF/معدل البت) ============
   if (session.awaiting_target_value) {
     const value = normalizeTargetValue(session.codec, session.encode_method, text);
     if (value === null) {
@@ -460,6 +323,7 @@ async function handleText(env, cfg, message) {
     return;
   }
 
+  // ============ الدقة ============
   if (session.awaiting_res) {
     if (!isValidResolution(text)) {
       await sendMessage(cfg.botToken, chatId, "أرسل ارتفاعاً صحيحاً بين 144 و2160، مثل 550:\n\nللإلغاء أرسل /cancel");
@@ -472,9 +336,10 @@ async function handleText(env, cfg, message) {
     return;
   }
 
+  // ============ الاسم النهائي ============
   if (session.awaiting_filename) {
     session.filename = cleanFileName(text) || cleanFileName(session.default_name) || "video";
-    await confirmAndSend(env, cfg, chatId, session, null);
+    await askConfirmation(env, cfg, chatId, session);
     return;
   }
 
@@ -523,6 +388,25 @@ async function handleCallback(env, cfg, query) {
 
   const session = (await getSession(env, chatId)) || {};
 
+  if (data === "confirm_action") {
+    if (!session.pending_confirmation) {
+      await editMessage(cfg.botToken, chatId, messageId, "⚠️ لا توجد عملية معلقة للتأكيد.");
+      return;
+    }
+    await confirmAndSend(env, cfg, chatId, session, messageId);
+    return;
+  }
+
+  if (data === "cancel_action") {
+    if (!session.pending_confirmation) {
+      await editMessage(cfg.botToken, chatId, messageId, "⚠️ لا توجد عملية معلقة للإلغاء.");
+      return;
+    }
+    await deleteSession(env, chatId);
+    await editMessage(cfg.botToken, chatId, messageId, "🚫 تم إلغاء العملية.");
+    return;
+  }
+
   if (data === "cancel") {
     await deleteSession(env, chatId);
     await editMessage(cfg.botToken, chatId, messageId, "🚫 تم إلغاء العملية.");
@@ -534,6 +418,7 @@ async function handleCallback(env, cfg, query) {
     return;
   }
 
+  // ============ 1. المرمّز ============
   if (data.startsWith("codec_")) {
     const codec = data.split("_")[1];
     if (!["av1", "audio"].includes(codec)) return;
@@ -541,12 +426,14 @@ async function handleCallback(env, cfg, query) {
     session.codec = codec;
 
     if (codec === "audio") {
+      // مسار الصوت: لا دقة
       session.preset = "6";
       session.encode_method = "crf";
       session.awaiting_target_value = true;
       await setSession(env, chatId, session);
       await editMessage(cfg.botToken, chatId, messageId, "🎵 تم اختيار: صوت فقط\n\nأرسل معدل بت الصوت (من 6k إلى 510k)، مثال: 32k أو 48k:");
     } else {
+      // مسار الفيديو: إعداد سرعة AV1 ثم اختيار طريقة الترميز.
       session.awaiting_preset = true;
       await setSession(env, chatId, session);
       await editMessage(cfg.botToken, chatId, messageId, "🎞️ المرمّز المختار: AV1\n\n" + presetPrompt());
@@ -554,6 +441,7 @@ async function handleCallback(env, cfg, query) {
     return;
   }
 
+  // ============ طريقة الترميز ============
   if (data.startsWith("encmethod_")) {
     const method = data.split("_")[1];
     if (!isValidEncodeMethod(session.codec, method)) return;
@@ -565,6 +453,7 @@ async function handleCallback(env, cfg, query) {
     return;
   }
 
+  // ============ 5. التسمية التلقائية (لوضع /setup) ============
   if (data === "autoname_keep") {
     session.auto_naming = "source";
     delete session.series_title;
@@ -588,6 +477,7 @@ async function handleCallback(env, cfg, query) {
     return;
   }
 
+  // ============ 6. الدقة ============
   if (data === "custom_res") {
     session.awaiting_res = true;
     await setSession(env, chatId, session);
@@ -615,7 +505,7 @@ async function handleCallback(env, cfg, query) {
 
   if (data === "name_skip") {
     session.filename = cleanFileName(session.default_name) || "video";
-    await confirmAndSend(env, cfg, chatId, session, messageId);
+    await askConfirmation(env, cfg, chatId, session);
     return;
   }
 }
@@ -783,26 +673,50 @@ async function runAutomatic(env, cfg, chatId, preset, source, sourceName, label)
 }
 
 // ---------------------------------------------------------------------------
-// الإرسال
+// التأكيد والإرسال
 // ---------------------------------------------------------------------------
+
+function confirmKeyboardMarkup() {
+  return {
+    inline_keyboard: [
+      [
+        { text: "✅ تأكيد", callback_data: "confirm_action" },
+        { text: "🚫 إلغاء", callback_data: "cancel_action" },
+      ],
+    ],
+  };
+}
+
+async function askConfirmation(env, cfg, chatId, session) {
+  // [إصلاح] كتابة واحدة فقط للجلسة بدل كتابتين متتاليتين (أولاهما بـ confirmation_message_id فارغ).
+  // الكتابة المزدوجة القديمة كانت تفتح نافذة قصيرة لسباق قراءة/كتابة في KV: لو وصل تأكيد المستخدم
+  // في تلك اللحظة، كان confirmation_message_id يُقرأ فارغًا فيتحول progress_message_id لاحقًا
+  // لسلسلة فارغة تصل بصمت لـ GitHub Actions (بلا أي خطأ ظاهر في السجل).
+  session.awaiting_filename = false;
+  session.pending_confirmation = true;
+  await setSession(env, chatId, session);
+
+  const summary = buildSummaryMessage(session);
+  const sent = await sendMessageWithReturn(
+    cfg.botToken,
+    chatId,
+    `📋 ملخص العملية:\n${summary}\n\nهل تريد تأكيد الإرسال؟`,
+    confirmKeyboardMarkup(),
+  );
+  session.confirmation_message_id = sent?.result?.message_id ?? null;
+  await setSession(env, chatId, session);
+}
 
 async function confirmAndSend(env, cfg, chatId, session, messageId) {
   session.pending_confirmation = false;
-  const text = "⏳ جارٍ العمل...";
-  let progressMessageId = null;
+  // [إصلاح] let بدل const: لو لم يصل أي معرف صالح (لا من زر الضغط ولا من الجلسة)،
+  // ننشئ رسالة جديدة فورًا بدل أن نكمل بمعرف فارغ يُسكت كل تحديثات التقدم لاحقًا.
+  let progressMessageId = messageId || session.confirmation_message_id || null;
 
-  if (messageId) {
-    const editResult = await sendTelegram(cfg.botToken, "editMessageText", {
-      chat_id: chatId,
-      message_id: messageId,
-      text,
-    });
-    if (editResult.ok) {
-      progressMessageId = messageId;
-    }
-  }
-
-  if (!progressMessageId) {
+  const text = "✅ تم تأكيد العملية. جارٍ الإرسال...";
+  if (progressMessageId) {
+    await editMessage(cfg.botToken, chatId, progressMessageId, text);
+  } else {
     const sent = await sendMessageWithReturn(cfg.botToken, chatId, text);
     progressMessageId = sent?.result?.message_id ?? null;
   }
@@ -823,7 +737,7 @@ async function finalizeAndTrigger(env, cfg, chatId, session, canRetry) {
   const success = await triggerGitHub(cfg, session, chatId);
   if (success) {
     await deleteSession(env, chatId);
-    await sendMessage(cfg.botToken, chatId, "⏳ جارٍ العمل على الضغط... سيتم إشعارك عند الانتهاء.");
+    await sendMessage(cfg.botToken, chatId, "✅ تم إرسال المهمة إلى مصنع الضغط السحابي.");
     return;
   }
 
@@ -848,6 +762,8 @@ async function triggerGitHub(cfg, session, chatId) {
     return false;
   }
 
+  // [إصلاح] شبكة أمان أخيرة: لو progress_message_id وصل فارغًا رغم كل الإصلاحات السابقة
+  // (مثلاً مهمة قديمة أو خطأ غير متوقع)، أخبر المستخدم صراحة بدل الصمت التام.
   if (!session.progress_message_id) {
     await sendMessage(
       cfg.botToken,
