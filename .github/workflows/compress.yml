@@ -55,7 +55,6 @@ on:
 
 concurrency:
   group: video-compression-${{ github.event.inputs.chat_id }}
-  queue: max
   cancel-in-progress: false
 
 permissions:
@@ -194,23 +193,39 @@ jobs:
           fi
           export PATH="$HOME/.venvs/fetch/bin:$PATH"
           cat > download_source.py <<'PY'
-          import asyncio, concurrent.futures, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+          import asyncio, concurrent.futures, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
           from pathlib import Path
           sys.excepthook=lambda typ,val,tb: print('[download] failed: '+typ.__name__,file=sys.stderr)
-          URL=os.getenv('VIDEO_URL','').strip(); MID=os.getenv('MESSAGE_ID','').strip(); TG_RE=re.compile(r'^https?://(t\.me|telegram\.me|telegram\.dog)/',re.I)
-          token=os.getenv('BOT_TOKEN',''); chat=os.getenv('CHAT_ID',''); pmid=os.getenv('PROGRESS_MESSAGE_ID','')
+          URL=os.getenv('VIDEO_URL','').strip(); MID_ENV=os.getenv('MESSAGE_ID','').strip(); TG_RE=re.compile(r'^https?://(t\.me|telegram\.me|telegram\.dog)/',re.I)
+          TOKEN=os.getenv('BOT_TOKEN',''); CHAT=os.getenv('CHAT_ID','')
+          MID=[os.getenv('PROGRESS_MESSAGE_ID','') or None]
           last_edit=0.0
+          def edit_or_send(text):
+              # يحاول تعديل رسالة التقدم الحالية؛ وإن فشل (محذوفة/ID فارغ) يرسل رسالة جديدة
+              # ويتابع التعديل عليها بدل أن تختفي كل التحديثات بصمت.
+              if not(TOKEN and CHAT): return
+              if MID[0]:
+                  payload=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
+                  req=urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=payload)
+                  try:
+                      urllib.request.urlopen(req,timeout=15).read()
+                      return
+                  except Exception as e:
+                      print(f'[progress] message edit failed: {type(e).__name__}; sending new message',flush=True)
+              payload=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
+              req=urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=payload)
+              try:
+                  resp=urllib.request.urlopen(req,timeout=15).read()
+                  new_id=json.loads(resp).get('result',{}).get('message_id')
+                  if new_id: MID[0]=new_id
+              except Exception as e:
+                  print(f'[progress] fallback send failed: {type(e).__name__}',flush=True)
           def update(text, force=False):
               global last_edit
               now=time.monotonic()
               if not force and now-last_edit<10: return
               last_edit=now
-              if token and chat and pmid:
-                  import json
-                  payload=urllib.parse.urlencode({'chat_id':chat,'message_id':pmid,'text':text}).encode()
-                  req=urllib.request.Request(f'https://api.telegram.org/bot{token}/editMessageText',data=payload)
-                  try: urllib.request.urlopen(req,timeout=15).read()
-                  except Exception as e: print(f'[progress] message edit failed: {type(e).__name__}',flush=True)
+              edit_or_send(text)
               print('[progress] '+text.replace('\n',' '),flush=True)
           def pct_text(done,total):
               return f'{min(100,done*100//total)}% ({done}/{total} bytes)' if total else f'{done} bytes'
@@ -324,11 +339,11 @@ jobs:
                   if len(parts)<2 or not parts[-1].isdigit(): return None,None
                   if parts[0]=='c' and len(parts)>=3 and parts[1].isdigit(): return PeerChannel(int(parts[1])),int(parts[-1])
                   return parts[0],int(parts[-1])
-              mode='bot' if MID else 'session'; session=StringSession() if mode=='bot' else StringSession(os.getenv('TG_SESSION',''))
+              mode='bot' if MID_ENV else 'session'; session=StringSession() if mode=='bot' else StringSession(os.getenv('TG_SESSION',''))
               client=TelegramClient(session,int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
               await client.start(bot_token=os.getenv('BOT_TOKEN')) if mode=='bot' else await client.connect()
               if mode=='session' and not await client.is_user_authorized(): raise RuntimeError('جلسة تيليجرام غير مصرح بها')
-              peer,msgid=(int(os.environ['SOURCE_CHAT_ID']),int(MID)) if MID else link_target(URL)
+              peer,msgid=(int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)) if MID_ENV else link_target(URL)
               if peer is None: raise RuntimeError('رابط رسالة تيليجرام غير صالح')
               msg=await client.get_messages(peer,ids=msgid)
               supported=bool(msg and any(getattr(msg,k,None) for k in ('video','audio','voice','video_note','animation')))
@@ -354,7 +369,7 @@ jobs:
                           if attempt==3: raise
                           await asyncio.sleep(3*attempt)
               finally: await client.disconnect()
-          if MID or (URL and TG_RE.match(URL)):
+          if MID_ENV or (URL and TG_RE.match(URL)):
               venv=os.path.expanduser('~/.venvs/fetch')
               asyncio.run(telegram())
           elif URL:
@@ -483,18 +498,30 @@ jobs:
 
           run_audio_progress() {
             python3 - "$FFPROBE" "$FFMPEG" "$@" <<'PY'
-          import os,subprocess,sys,time,urllib.parse,urllib.request
+          import json,os,subprocess,sys,time,urllib.parse,urllib.request
           ffprobe,ffmpeg=sys.argv[1:3]; cmd=sys.argv[3:]
           try: duration=float(subprocess.check_output([ffprobe,'-v','error','-show_entries','format=duration','-of','csv=p=0','raw_input.mp4'],text=True).strip())
           except Exception: duration=0
           cmd=[ffmpeg,'-progress','pipe:1','-nostats']+cmd
           proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0
+          TOKEN=os.getenv('BOT_TOKEN'); CHAT=os.getenv('CHAT_ID')
+          MID=[os.getenv('PROGRESS_MESSAGE_ID') or None]
           def edit(text):
-              token=os.getenv('BOT_TOKEN'); chat=os.getenv('CHAT_ID'); mid=os.getenv('PROGRESS_MESSAGE_ID')
-              if not(token and chat and mid): return
-              data=urllib.parse.urlencode({'chat_id':chat,'message_id':mid,'text':text}).encode()
-              try: urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{token}/editMessageText',data=data),timeout=15).read()
-              except Exception as e: print('[progress] edit failed: '+type(e).__name__,flush=True)
+              if not(TOKEN and CHAT): return
+              if MID[0]:
+                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
+                      return
+                  except Exception as e:
+                      print('[progress] edit failed: '+type(e).__name__+'; sending new message',flush=True)
+              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
+              try:
+                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
+                  new_id=json.loads(resp).get('result',{}).get('message_id')
+                  if new_id: MID[0]=new_id
+              except Exception as e:
+                  print('[progress] fallback send failed: '+type(e).__name__,flush=True)
           for line in proc.stdout:
               if line.startswith('out_time_ms='):
                   try: seconds=int(line.split('=',1)[1])/1e6
@@ -556,13 +583,31 @@ jobs:
             "$ARCHIVER" x -y -aoa -oarchive_source raw_input.mp4 >/dev/null
 
             ARCHIVER="$ARCHIVER" FFMPEG="$FFMPEG" FFPROBE="$FFPROBE" PROGRESS_MESSAGE_ID="$PROGRESS_MESSAGE_ID" CHAT_ID="$CHAT_ID" BOT_TOKEN="$BOT_TOKEN" python3 - <<'PY'
-          import concurrent.futures, os, shutil, subprocess, sys, time, zipfile
+          import concurrent.futures, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request, zipfile
           from pathlib import Path
           root = Path("archive_source")
           output = Path("archive_output")
           bitrate = "14k"
           ffmpeg = os.environ.get("FFMPEG", "ffmpeg")
           ffprobe = os.environ.get("FFPROBE", "ffprobe")
+          TOKEN = os.getenv('BOT_TOKEN'); CHAT = os.getenv('CHAT_ID')
+          MID = [os.getenv('PROGRESS_MESSAGE_ID') or None]
+          def edit_or_send(text):
+              if not(TOKEN and CHAT): return
+              if MID[0]:
+                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
+                      return
+                  except Exception as exc:
+                      print('[progress] edit failed: '+type(exc).__name__+'; sending new message',flush=True)
+              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
+              try:
+                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
+                  new_id=json.loads(resp).get('result',{}).get('message_id')
+                  if new_id: MID[0]=new_id
+              except Exception as exc:
+                  print('[progress] fallback send failed: '+type(exc).__name__,flush=True)
           if not root.is_dir():
               sys.exit("لم يتم إنشاء مجلد الاستخراج")
           files = sorted(p for p in root.rglob("*") if p.is_file())
@@ -624,13 +669,8 @@ jobs:
                   if now-last_report>=10:
                       last_report=now; percent=completed*100//len(jobs)
                       text=f'ضغط الأرشيف الصوتي: {percent}% من الملفات ({completed}/{len(jobs)})'
-                      token=os.getenv('BOT_TOKEN'); chat=os.getenv('CHAT_ID'); mid=os.getenv('PROGRESS_MESSAGE_ID')
                       print('[progress] '+text,flush=True)
-                      if token and chat and mid:
-                          import urllib.parse,urllib.request
-                          data=urllib.parse.urlencode({'chat_id':chat,'message_id':mid,'text':text}).encode()
-                          try: urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{token}/editMessageText',data=data),timeout=15).read()
-                          except Exception as exc: print('[progress] edit failed: '+type(exc).__name__,flush=True)
+                      edit_or_send(text)
           result_map = {source: dest for source, dest, _ in results}
           if len(result_map) != len(audio):
               sys.exit("بعض الملفات الصوتية لم تُعالج")
@@ -906,6 +946,9 @@ jobs:
           FFMPEG="$HOME/codec-build/bin/ffmpeg"; FFPROBE="$HOME/codec-build/bin/ffprobe"
           IN="chunks_raw/chunk_${CHUNK_ID}.mkv"; OUT_DIR=chunks_encoded; OUT_FILE="${OUT_DIR}/encoded_${CHUNK_ID}.mkv"
           mkdir -p "$OUT_DIR"; test -s "$IN"
+          # ملف يحمل معرف رسالة التقدم الحالي؛ يُحدَّث إن أُرسلت رسالة بديلة (مثلاً بين الـpass الأول والثاني).
+          MID_FILE="${RUNNER_TEMP:-/tmp}/progress_mid_${CHUNK_ID}.txt"
+          [ -f "$MID_FILE" ] || printf '%s' "$PROGRESS_MESSAGE_ID" > "$MID_FILE"
           [[ "$PRESET_INPUT" =~ ^([0-9]|1[0-3])$ ]] || { echo 'Invalid preset: expected 0-13' >&2; exit 1; }
           [[ "$FRAME_RATE" =~ ^(auto|[0-9]+(\.[0-9]+)?|[0-9]+/[0-9]+)$ ]] || { echo 'Invalid frame rate' >&2; exit 1; }
           if [ "$RESOLUTION" != auto ]; then
@@ -935,19 +978,42 @@ jobs:
           elif [ "${IS_HDR:-false}" = true ]; then COLOR_ARGS=(-colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084)
           elif [ "${IS_BT2020:-false}" = true ]; then COLOR_ARGS=(-colorspace bt2020nc -color_primaries bt2020 -color_trc "${SRC_TRANSFER:-bt709}"); fi
           IN_DUR=$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$IN")
-          export PROGRESS_DURATION="$IN_DUR" PROGRESS_CHUNK="$CHUNK_ID" PROGRESS_MESSAGE_ID CHAT_ID BOT_TOKEN
+          export PROGRESS_DURATION="$IN_DUR" PROGRESS_CHUNK="$CHUNK_ID" PROGRESS_MID_FILE="$MID_FILE" CHAT_ID BOT_TOKEN
           run_progress() {
             python3 - "$PROGRESS_DURATION" "$PROGRESS_CHUNK" "$1" "${@:2}" <<'PY'
-          import os,subprocess,sys,time,urllib.parse,urllib.request
+          import json,os,subprocess,sys,time,urllib.parse,urllib.request
           dur=float(sys.argv[1] or 0); chunk=sys.argv[2]; label=sys.argv[3]; cmd=sys.argv[4:]
           cmd=[cmd[0],'-progress','pipe:1','-nostats']+cmd[1:]
           p=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0; t0=time.monotonic()
+          TOKEN=os.getenv('BOT_TOKEN'); CHAT=os.getenv('CHAT_ID')
+          MID_FILE=os.getenv('PROGRESS_MID_FILE')
+          def load_mid():
+              try:
+                  with open(MID_FILE) as f: v=f.read().strip()
+                  return v or None
+              except Exception: return None
+          def save_mid(v):
+              try:
+                  with open(MID_FILE,'w') as f: f.write(str(v or ''))
+              except Exception: pass
+          MID=[load_mid()]
           def edit(text):
-              token=os.getenv('BOT_TOKEN'); chat=os.getenv('CHAT_ID'); mid=os.getenv('PROGRESS_MESSAGE_ID')
-              if not(token and chat and mid): return
-              data=urllib.parse.urlencode({'chat_id':chat,'message_id':mid,'text':text}).encode()
-              try: urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{token}/editMessageText',data=data),timeout=15).read()
-              except Exception as e: print('[progress] edit failed: '+type(e).__name__,flush=True)
+              if not(TOKEN and CHAT): return
+              if MID[0]:
+                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
+                      return
+                  except Exception as e:
+                      print('[progress] edit failed: '+type(e).__name__+'; sending new message',flush=True)
+              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
+              try:
+                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
+                  new_id=json.loads(resp).get('result',{}).get('message_id')
+                  if new_id:
+                      MID[0]=new_id; save_mid(new_id)
+              except Exception as e:
+                  print('[progress] fallback send failed: '+type(e).__name__,flush=True)
           for line in p.stdout:
               if line.startswith('out_time_ms='):
                   try: sec=int(line.split('=',1)[1])/1e6
@@ -1182,15 +1248,27 @@ jobs:
           CAPTION=$(printf '📁 %s\n📐 %s\n⏱ %s\n🔊 %s' "$FINAL_FILE_NAME" "$ACTUAL_RES" "$DURATION_FMT" "$ACTUAL_ABR")
           export CAPTION
           "$HOME/.venvs/telegram/bin/python" <<'PYEOF'
-          import asyncio, os, sys, time, urllib.parse, urllib.request
+          import asyncio, json, os, sys, time, urllib.parse, urllib.request
           from telethon import TelegramClient
           from telethon.sessions import StringSession
+          TOKEN=os.getenv('BOT_TOKEN'); CHAT=os.getenv('CHAT_ID')
+          MID=[os.getenv('PROGRESS_MESSAGE_ID') or None]
           def edit(text):
-              token=os.getenv('BOT_TOKEN'); chat=os.getenv('CHAT_ID'); mid=os.getenv('PROGRESS_MESSAGE_ID')
-              if not(token and chat and mid): return
-              data=urllib.parse.urlencode({'chat_id':chat,'message_id':mid,'text':text}).encode()
-              try: urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{token}/editMessageText',data=data),timeout=15).read()
-              except Exception as e: print('[progress] message edit failed: '+type(e).__name__,flush=True)
+              if not(TOKEN and CHAT): return
+              if MID[0]:
+                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
+                      return
+                  except Exception as e:
+                      print('[progress] message edit failed: '+type(e).__name__+'; sending new message',flush=True)
+              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
+              try:
+                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
+                  new_id=json.loads(resp).get('result',{}).get('message_id')
+                  if new_id: MID[0]=new_id
+              except Exception as e:
+                  print('[progress] fallback send failed: '+type(e).__name__,flush=True)
           async def main():
               channel=os.environ.get('TG_CHANNEL_ID','').strip()
               if not channel: print('TG_CHANNEL_ID غير مضبوط في الأسرار',file=sys.stderr); return 1
@@ -1209,12 +1287,21 @@ jobs:
                           print('[progress] '+text,flush=True); edit(text)
                   edit('بدء رفع الملف إلى تيليجرام')
                   await client.send_file(int(channel),path,caption=os.environ['CAPTION'],force_document=True,progress_callback=progress)
-                  edit('اكتمل الإرسال.')
+                  edit('اكتمل الإرسال.\n' + os.environ['CAPTION'])
                   print('File upload completed')
                   return 0
               finally: await client.disconnect()
           sys.exit(asyncio.run(main()))
           PYEOF
+
+          # ضمان أخير: رسالة اكتمال جديدة مستقلة تمامًا عن نجاح أو فشل أي تعديل سابق،
+          # بنفس أسلوب الكود القديم المضمون — تصل طالما BOT_TOKEN وCHAT_ID صحيحين.
+          FINAL_MESSAGE=$(printf '✅ تم الضغط وإرسال الملف بنجاح!\n%s' "$CAPTION")
+          curl --fail --silent --show-error \
+            -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=${FINAL_MESSAGE}" \
+            || echo "[progress] تنبيه: فشل إرسال رسالة الاكتمال المضمونة أيضًا" >&2
 
   # ============================================================
   # 5. إشعار الفشل
