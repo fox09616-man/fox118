@@ -688,9 +688,12 @@ function confirmKeyboardMarkup() {
 }
 
 async function askConfirmation(env, cfg, chatId, session) {
+  // [إصلاح] كتابة واحدة فقط للجلسة بدل كتابتين متتاليتين (أولاهما بـ confirmation_message_id فارغ).
+  // الكتابة المزدوجة القديمة كانت تفتح نافذة قصيرة لسباق قراءة/كتابة في KV: لو وصل تأكيد المستخدم
+  // في تلك اللحظة، كان confirmation_message_id يُقرأ فارغًا فيتحول progress_message_id لاحقًا
+  // لسلسلة فارغة تصل بصمت لـ GitHub Actions (بلا أي خطأ ظاهر في السجل).
   session.awaiting_filename = false;
   session.pending_confirmation = true;
-  session.confirmation_message_id = null;
   await setSession(env, chatId, session);
 
   const summary = buildSummaryMessage(session);
@@ -706,18 +709,20 @@ async function askConfirmation(env, cfg, chatId, session) {
 
 async function confirmAndSend(env, cfg, chatId, session, messageId) {
   session.pending_confirmation = false;
-  const progressMessageId = messageId || session.confirmation_message_id || null;
-  session.progress_message_id = progressMessageId;
-  await setSession(env, chatId, session);
+  // [إصلاح] let بدل const: لو لم يصل أي معرف صالح (لا من زر الضغط ولا من الجلسة)،
+  // ننشئ رسالة جديدة فورًا بدل أن نكمل بمعرف فارغ يُسكت كل تحديثات التقدم لاحقًا.
+  let progressMessageId = messageId || session.confirmation_message_id || null;
 
   const text = "✅ تم تأكيد العملية. جارٍ الإرسال...";
   if (progressMessageId) {
     await editMessage(cfg.botToken, chatId, progressMessageId, text);
   } else {
     const sent = await sendMessageWithReturn(cfg.botToken, chatId, text);
-    session.progress_message_id = sent?.result?.message_id ?? null;
-    await setSession(env, chatId, session);
+    progressMessageId = sent?.result?.message_id ?? null;
   }
+
+  session.progress_message_id = progressMessageId;
+  await setSession(env, chatId, session);
   await finalizeAndTrigger(env, cfg, chatId, session, true);
 }
 
@@ -755,6 +760,16 @@ async function triggerGitHub(cfg, session, chatId) {
   if (!cfg.githubToken) {
     console.error("GITHUB_TOKEN is not configured");
     return false;
+  }
+
+  // [إصلاح] شبكة أمان أخيرة: لو progress_message_id وصل فارغًا رغم كل الإصلاحات السابقة
+  // (مثلاً مهمة قديمة أو خطأ غير متوقع)، أخبر المستخدم صراحة بدل الصمت التام.
+  if (!session.progress_message_id) {
+    await sendMessage(
+      cfg.botToken,
+      chatId,
+      "⚠️ تنبيه: لن تظهر تحديثات التقدم لهذه المهمة (تعذر إنشاء رسالة التتبع). سيصلك الملف عند الانتهاء رغم ذلك.",
+    );
   }
 
   const codec = session.codec || "av1";
