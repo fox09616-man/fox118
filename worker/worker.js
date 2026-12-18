@@ -21,44 +21,6 @@ const AUTH_LOCK_SECONDS = 900;
 const SESSION_TTL_SECONDS = 3600;
 const MAX_NAME_LENGTH = 120;
 
-// ============================================================================
-// تشكيلات الفلاتر الجاهزة — يجب أن تطابق workflow_dispatch inputs في compress.yml
-// ============================================================================
-const FILTER_PRESETS = ["modern-anime", "old-anime", "realistic"];
-const FILTER_PRESET_DEFAULT = "off";
-
-function normalizeEncodeMode(mode, codec = "av1") {
-  if (codec === "audio") return "audio";
-  return mode === "filters" || mode === "dt2" ? "filters" : "nofilters";
-}
-
-function normalizeFilterPreset(value, mode) {
-  if (mode !== "filters" && mode !== "dt2") return "off";
-  const selected = String(value || "").trim();
-  if (FILTER_PRESETS.includes(selected)) return selected;
-  const legacy = {
-    "dt-smooth": "modern-anime",
-    "anime-balanced": "modern-anime",
-    "anime-vibrant": "modern-anime",
-    "anime-cinematic": "modern-anime",
-    "old-restoration": "old-anime",
-    "movie-balanced": "realistic",
-    "movie-vibrant": "realistic",
-    "clean-gentle": "realistic",
-    custom: "realistic",
-  };
-  return legacy[selected] || (mode === "dt2" ? "modern-anime" : "realistic");
-}
-
-function isAnimeSpatialPreset(value) {
-  return value === "modern-anime" || value === "old-anime";
-}
-
-function normalizeSpatialCrf(value) {
-  const text = String(value ?? "");
-  return /^(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(text) ? text : "48";
-}
-
 // امتدادات الوسائط (فيديو + صوت) والأرشيف.
 const MEDIA_EXT_RE =
   /\.(tar\.gz|tar\.bz2|tar\.xz|mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mts|vob|3gp|3g2|ogv|mpeg|mpg|m3u8|mp3|m4a|aac|opus|ogg|oga|wav|flac|wma|amr|ac3|dts|mka|aiff|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso)$/i;
@@ -329,19 +291,12 @@ async function handleText(env, cfg, message) {
     session.preset = text;
     session.awaiting_preset = false;
     await sendMessage(cfg.botToken, chatId, `✅ تم تسجيل AV1 preset: ${text}`);
-    if (isAnimeSpatialPreset(normalizeFilterPreset(session.filter_preset, session.encode_mode))) {
-      session.encode_method = "crf";
-      session.awaiting_target_value = true;
-      await setSession(env, chatId, session);
-      await sendMessage(cfg.botToken, chatId, "🧼 مسارا الأنمي الحديث والقديم يستخدمان CRF فقط.\n\n" + encodeMethodPrompt("av1", "crf"));
-    } else {
-      await setSession(env, chatId, session);
-      await sendEncodeMethodKeyboard(cfg.botToken, chatId, codec);
-    }
+    await setSession(env, chatId, session);
+    await sendEncodeMethodKeyboard(cfg.botToken, chatId, codec);
     return;
   }
 
-  // ============ القيمة (CRF/بت/VMAF) ============
+  // ============ القيمة (CRF/معدل البت) ============
   if (session.awaiting_target_value) {
     const value = normalizeTargetValue(session.codec, session.encode_method, text);
     if (value === null) {
@@ -471,104 +426,30 @@ async function handleCallback(env, cfg, query) {
     session.codec = codec;
 
     if (codec === "audio") {
-      // مسار الصوت: لا فلاتر، لا دقة
-      session.encode_mode = "audio";
-      session.filter_preset = "off";
+      // مسار الصوت: لا دقة
       session.preset = "6";
       session.encode_method = "crf";
       session.awaiting_target_value = true;
       await setSession(env, chatId, session);
       await editMessage(cfg.botToken, chatId, messageId, "🎵 تم اختيار: صوت فقط\n\nأرسل معدل بت الصوت (من 6k إلى 510k)، مثال: 32k أو 48k:");
     } else {
-      // مسار AV1: اسأل عن وضع الصورة
-      await setSession(env, chatId, session);
-      await editMessage(cfg.botToken, chatId, messageId, "🎞️ المرمّز المختار: AV1");
-      await sendEncodeModeKeyboard(cfg.botToken, chatId);
-    }
-    return;
-  }
-
-  // ============ 2. وضع الصورة ============
-  if (data.startsWith("mode_")) {
-    const mode = data.slice("mode_".length);
-    if (!["filters", "nofilters"].includes(mode)) return;
-
-    session.encode_mode = mode;
-    if (mode === "filters") {
-      session.filter_preset = "";
-      session.awaiting_preset = false;
-      await setSession(env, chatId, session);
-      await editMessage(cfg.botToken, chatId, messageId, filterPresetPrompt(), filterPresetKeyboardMarkup());
-    } else {
-      session.filter_preset = "off";
+      // مسار الفيديو: إعداد سرعة AV1 ثم اختيار طريقة الترميز.
       session.awaiting_preset = true;
       await setSession(env, chatId, session);
-      await editMessage(cfg.botToken, chatId, messageId, "✨ تم اختيار: بدون فلاتر\n\n" + presetPrompt());
+      await editMessage(cfg.botToken, chatId, messageId, "🎞️ المرمّز المختار: AV1\n\n" + presetPrompt());
     }
     return;
   }
 
-  // ============ 3. اختيار مسار الفلاتر ============
-  if (data.startsWith("fpreset_")) {
-    const preset = data.slice("fpreset_".length);
-    if (!FILTER_PRESETS.includes(preset)) return;
-
-    session.encode_mode = "filters";
-    session.filter_preset = preset;
-    session.awaiting_preset = true;
-    await setSession(env, chatId, session);
-    await editMessage(
-      cfg.botToken,
-      chatId,
-      messageId,
-      `✅ المسار: ${filterPresetLabel(preset)}\n\n${presetPrompt()}`,
-    );
-    return;
-  }
-
-  // ============ 4. طريقة الترميز ============
+  // ============ طريقة الترميز ============
   if (data.startsWith("encmethod_")) {
     const method = data.split("_")[1];
     if (!isValidEncodeMethod(session.codec, method)) return;
 
     session.encode_method = method;
-    if (method === "auto") {
-      session.target_value = "85";
-      session.awaiting_target_value = false;
-      await setSession(env, chatId, session);
-      await editMessage(
-        cfg.botToken,
-        chatId,
-        messageId,
-        "🎯 جودة تلقائية موزّعة حسب المشهد (Av1an Target Quality): يقسّم Av1an الجزء إلى مشاهد، يقيس VMAF لكل مشهد، ويختار CRF الذي يبلغ الدرجة المستهدفة بأصغر حجم.\nالافتراضي: VMAF 85.",
-        {
-          inline_keyboard: [
-            [{ text: "✅ متابعة (VMAF 85)", callback_data: "autoref_ok" }],
-            [{ text: "✏️ درجة VMAF أخرى", callback_data: "autoref_custom" }],
-            [{ text: "🚫 إلغاء", callback_data: "cancel" }],
-          ],
-        },
-      );
-      return;
-    }
     session.awaiting_target_value = true;
     await setSession(env, chatId, session);
     await editMessage(cfg.botToken, chatId, messageId, encodeMethodPrompt(session.codec, method));
-    return;
-  }
-
-  if (data === "autoref_ok" && session.encode_method === "auto") {
-    session.target_value = session.target_value || "85";
-    await setSession(env, chatId, session);
-    await editMessage(cfg.botToken, chatId, messageId, `✅ جودة تلقائية بدرجة VMAF مستهدفة ${session.target_value}`);
-    await sendQualityKeyboard(cfg.botToken, chatId, RESOLUTIONS);
-    return;
-  }
-
-  if (data === "autoref_custom" && session.encode_method === "auto") {
-    session.awaiting_target_value = true;
-    await setSession(env, chatId, session);
-    await editMessage(cfg.botToken, chatId, messageId, encodeMethodPrompt(session.codec, "auto"));
     return;
   }
 
@@ -724,7 +605,7 @@ function formatEpisode(value) {
   return String(Number.parseInt(value, 10)).padStart(2, "0");
 }
 
-const VIDEO_AUDIO_LABEL = "Opus 16k أحادي";
+const VIDEO_AUDIO_LABEL = "Opus 14k أحادي";
 
 function resolutionText(resolution) {
   return resolution === "auto" ? "نفس جودة الفيديو الأصلية" : `${resolution}p (بلا رفع إن كان المصدر أقل)`;
@@ -765,27 +646,29 @@ async function releaseEpisode(env, chatId, episode) {
 
 async function runAutomatic(env, cfg, chatId, preset, source, sourceName, label) {
   const { name, episode } = await reserveAutoName(env, chatId, preset, sourceName);
-
-  const storedMode = preset.encode_mode || "nofilters";
-  const mode = normalizeEncodeMode(storedMode, preset.codec || "av1");
-  const filterPreset = normalizeFilterPreset(preset.filter_preset, storedMode);
-  const spatialAnime = isAnimeSpatialPreset(filterPreset);
+  const encodeMethod = isValidEncodeMethod(preset.codec || "av1", preset.encode_method)
+    ? preset.encode_method
+    : "crf";
+  const codec = preset.codec || "av1";
+  const savedPreset = String(preset.preset || preset.av1_preset || "6");
+  const presetValue = codec === "av1" && isValidPreset(codec, savedPreset) ? savedPreset : "6";
+  const savedTargetValue = normalizeTargetValue(codec, encodeMethod, preset.target_value || "");
+  const targetValue = savedTargetValue || (codec === "audio" ? "128k" : "28");
   const autoSession = {
     message_id: source.message_id,
     url: source.url,
-    codec: preset.codec || "av1",
-    encode_mode: mode,
-    preset: preset.preset || preset.av1_preset || "6",
-    encode_method: spatialAnime ? "crf" : (preset.encode_method || "crf"),
-    target_value: spatialAnime ? normalizeSpatialCrf(preset.target_value) : (preset.target_value || "28"),
+    codec,
+    preset: presetValue,
+    encode_method: encodeMethod,
+    target_value: targetValue,
     resolution: preset.resolution || "480",
-    filter_preset: filterPreset,
     filename: name,
     reserved_episode: episode,
     pending_confirmation: false,
   };
 
-  await sendMessage(cfg.botToken, chatId, `${label}: ${name}`);
+  const startMessage = await sendMessageWithReturn(cfg.botToken, chatId, `${label}: ${name}`);
+  autoSession.progress_message_id = startMessage?.result?.message_id ?? null;
   await finalizeAndTrigger(env, cfg, chatId, autoSession, false);
 }
 
@@ -823,13 +706,17 @@ async function askConfirmation(env, cfg, chatId, session) {
 
 async function confirmAndSend(env, cfg, chatId, session, messageId) {
   session.pending_confirmation = false;
+  const progressMessageId = messageId || session.confirmation_message_id || null;
+  session.progress_message_id = progressMessageId;
   await setSession(env, chatId, session);
 
   const text = "✅ تم تأكيد العملية. جارٍ الإرسال...";
-  if (messageId) {
-    await editMessage(cfg.botToken, chatId, messageId, text);
+  if (progressMessageId) {
+    await editMessage(cfg.botToken, chatId, progressMessageId, text);
   } else {
-    await sendMessage(cfg.botToken, chatId, text);
+    const sent = await sendMessageWithReturn(cfg.botToken, chatId, text);
+    session.progress_message_id = sent?.result?.message_id ?? null;
+    await setSession(env, chatId, session);
   }
   await finalizeAndTrigger(env, cfg, chatId, session, true);
 }
@@ -870,14 +757,9 @@ async function triggerGitHub(cfg, session, chatId) {
     return false;
   }
 
-  const requestedMode = session.encode_mode || "nofilters";
-  const encodeMode = normalizeEncodeMode(requestedMode, session.codec || "av1");
-  const filterPreset = normalizeFilterPreset(session.filter_preset, requestedMode);
-  const spatialAnime = isAnimeSpatialPreset(filterPreset);
-  const encodeMethod = spatialAnime ? "crf" : (session.encode_method || "crf");
-  const targetValue = spatialAnime
-    ? normalizeSpatialCrf(session.target_value)
-    : String(session.target_value || "28");
+  const codec = session.codec || "av1";
+  const encodeMethod = isValidEncodeMethod(codec, session.encode_method) ? session.encode_method : "crf";
+  const targetValue = String(session.target_value || (codec === "audio" ? "128k" : "28"));
 
   const body = {
     ref: cfg.ref,
@@ -885,15 +767,14 @@ async function triggerGitHub(cfg, session, chatId) {
       message_id: session.message_id ? String(session.message_id) : "",
       url: session.url || "",
       chat_id: String(chatId),
+      progress_message_id: session.progress_message_id ? String(session.progress_message_id) : "",
       filename: session.filename || "video",
       codec: session.codec || "av1",
       preset: session.preset || "6",
-      encode_mode: encodeMode,
       encode_method: encodeMethod,
       target_value: targetValue,
       resolution: session.resolution || "480",
-      frame_rate: spatialAnime ? "24000/1001" : "24",
-      filter_preset: filterPreset,
+      frame_rate: "24",
     },
   };
 
@@ -936,78 +817,42 @@ async function triggerGitHub(cfg, session, chatId) {
 
 function buildSummaryMessage(session) {
   const codecLabel = session.codec === "audio" ? "صوت فقط" : "AV1";
-  const methodLabel =
-    session.encode_method === "crf"
-      ? "CRF"
-      : session.encode_method === "twopass"
-        ? "Two-Pass"
-        : session.encode_method === "auto"
-          ? "جودة تلقائية (Av1an)"
-          : "استخراج صوت";
+  const methodLabel = session.codec === "audio" ? "استخراج صوت" : session.encode_method === "twopass" ? "Two-Pass" : "CRF";
   const resolutionLabel = resolutionText(session.resolution);
-
   const lines = [
     `📁 اسم الملف: ${session.filename || "غير محدد"}`,
     `🎞️ المرمّز: ${codecLabel}`,
     `🏎️ السرعة: ${session.preset || "-"}`,
     `🎛️ الطريقة: ${methodLabel}`,
-    `📊 ${session.encode_method === "auto" ? "VMAF المستهدف" : "القيمة"}: ${session.target_value || "-"}`,
+    `📊 ${session.codec === "audio" ? "معدل البت" : "قيمة CRF/معدل البت"}: ${session.target_value || "-"}`,
   ];
-
   if (session.codec !== "audio") {
     lines.push(`🎯 الدقة: ${resolutionLabel}`);
-
-    const mode = normalizeEncodeMode(session.encode_mode, session.codec);
-    if (mode === "filters") {
-      lines.push(`🧩 المسار: ${filterPresetLabel(normalizeFilterPreset(session.filter_preset, session.encode_mode))}`);
-    } else {
-      lines.push("🖼️ الوضع: بدون فلاتر");
-    }
-
     lines.push(`🔊 الصوت: ${VIDEO_AUDIO_LABEL}`);
   }
-
   return lines.join("\n");
 }
 
 function presetStatusText(preset) {
   if (!preset) return "لا يوجد إعداد محفوظ.";
-
   const codecLabel = preset.codec === "audio" ? "صوت فقط" : "AV1";
-  const methodLabel =
-    preset.encode_method === "crf"
-      ? "CRF"
-      : preset.encode_method === "twopass"
-        ? "Two-Pass"
-        : preset.encode_method === "auto"
-          ? "جودة تلقائية (Av1an)"
-          : "استخراج صوت";
+  const methodLabel = preset.codec === "audio" ? "استخراج صوت" : preset.encode_method === "twopass" ? "Two-Pass" : "CRF";
   const resolutionLabel = resolutionText(preset.resolution);
-
   const lines = [
     `المرمّز: ${codecLabel}`,
     `السرعة: ${preset.preset || "-"}`,
     `الطريقة: ${methodLabel}`,
-    `${preset.encode_method === "auto" ? "VMAF المستهدف" : "القيمة"}: ${preset.target_value}`,
+    `${preset.codec === "audio" ? "معدل البت" : "قيمة CRF/معدل البت"}: ${preset.target_value}`,
   ];
-
   if (preset.codec !== "audio") {
     lines.push(`الدقة: ${resolutionLabel}`);
-    const mode = normalizeEncodeMode(preset.encode_mode, preset.codec);
-    if (mode === "filters") {
-      lines.push(`المسار: ${filterPresetLabel(normalizeFilterPreset(preset.filter_preset, preset.encode_mode))}`);
-    } else {
-      lines.push("الوضع: بدون فلاتر");
-    }
     lines.push(`الصوت: ${VIDEO_AUDIO_LABEL}`);
   }
-
   if (preset.auto_naming === "series" && preset.series_title && preset.next_episode) {
     lines.push(`التسمية: ${preset.series_title} - E${formatEpisode(preset.next_episode)}`);
   } else {
     lines.push("التسمية: الاحتفاظ باسم الفيديو المرفق");
   }
-
   return lines.join("\n");
 }
 
@@ -1033,10 +878,6 @@ function startMessage(preset) {
     "- دقة مخصصة",
     "- نفس جودة الفيديو الأصلية (auto)",
     "",
-    "🧩 مسارات الفلاتر:",
-    "- أنمي حديث: تنعيم مكاني بلا LUT",
-    "- أنمي قديم: منحنى لوني دافئ وتنعيم مكاني محافظ (بلا ملف LUT)",
-    "- محتوى واقعي: إزالة ضجيج خفيفة مع الحفاظ على الملمس",
     preset?.active ? "" : null,
     preset?.active ? "▶️ الوضع التلقائي مفعّل حالياً." : null,
   ]
@@ -1054,8 +895,8 @@ function isValidPreset(codec, value) {
 }
 
 function isValidEncodeMethod(codec, method) {
-  if (codec === "av1") return ["crf", "twopass", "auto"].includes(method);
-  if (codec === "audio") return method === "audio" || method === "crf";
+  if (codec === "av1") return ["crf", "twopass"].includes(method);
+  if (codec === "audio") return method === "crf";
   return false;
 }
 
@@ -1085,9 +926,6 @@ function normalizeTargetValue(codec, method, value) {
   if (codec === "av1" && method === "crf") {
     return /^(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(text) ? text : null;
   }
-  if (codec === "av1" && method === "auto") {
-    return /^(?:[5-9][0-9])$/.test(text) ? text : null;
-  }
   return null;
 }
 
@@ -1104,16 +942,12 @@ function presetPrompt() {
 function targetValueHint(codec, method) {
   if (codec === "audio") return "أرسل معدل بت بين 6k و510k، مثل 32k أو 48k (بدون وحدة تُعتبر k).";
   if (codec === "av1" && method === "crf") return "أرسل قيمة CRF من 0 إلى 63، مثل 28 أو 35.";
-  if (codec === "av1" && method === "auto") return "أرسل درجة VMAF مستهدفة من 50 إلى 99، مثل 85.";
   return "أرسل معدل بت بين 20k و50M، مثل 250k أو 1000k (بدون وحدة تُعتبر k).";
 }
 
 function encodeMethodPrompt(codec, method) {
   if (codec === "av1" && method === "crf") {
     return "تم اختيار CRF. أرسل قيمة CRF من 0 إلى 63، مثل 28 أو 35:";
-  }
-  if (codec === "av1" && method === "auto") {
-    return "أرسل درجة VMAF مستهدفة للجودة التلقائية (من 50 إلى 99)، مثل 85:";
   }
   if (codec === "av1" && method === "twopass") {
     return "تم اختيار Two-Pass. أرسل معدل البت المستهدف، مثل 250k أو 1000k:";
@@ -1165,20 +999,16 @@ async function continueAfterResolution(env, botToken, chatId, session) {
 }
 
 async function savePresetAndConfirm(env, botToken, chatId, session) {
-  const rawMode = session.encode_mode || "nofilters";
-  const mode = normalizeEncodeMode(rawMode, session.codec || "av1");
-  const filterPreset = normalizeFilterPreset(session.filter_preset, rawMode);
-  const spatialAnime = isAnimeSpatialPreset(filterPreset);
+  const codec = session.codec || "av1";
+  const encodeMethod = isValidEncodeMethod(codec, session.encode_method) ? session.encode_method : "crf";
   const preset = {
-    codec: session.codec || "av1",
-    encode_mode: mode,
+    codec,
     preset: session.preset || "6",
-    encode_method: spatialAnime ? "crf" : (session.encode_method || "crf"),
-    target_value: spatialAnime ? normalizeSpatialCrf(session.target_value) : (session.target_value || "28"),
+    encode_method: encodeMethod,
+    target_value: session.target_value || (codec === "audio" ? "128k" : "28"),
     resolution: session.resolution || "480",
     auto_naming: session.auto_naming || "source",
     active: true,
-    filter_preset: filterPreset,
   };
 
   if (session.auto_naming === "series") {
@@ -1232,42 +1062,6 @@ async function sendCodecKeyboard(botToken, chatId) {
   await sendMessage(botToken, chatId, "⚙️ اختر المرمّز أو استخراج الصوت:", keyboard);
 }
 
-async function sendEncodeModeKeyboard(botToken, chatId) {
-  const keyboard = {
-    inline_keyboard: [
-      [{ text: "🛠️ مع فلاتر", callback_data: "mode_filters" }],
-      [{ text: "✨ بدون فلاتر", callback_data: "mode_nofilters" }],
-      [{ text: "🚫 إلغاء", callback_data: "cancel" }],
-    ],
-  };
-  await sendMessage(botToken, chatId, "🖼️ اختر وضع الصورة:", keyboard);
-}
-
-function filterPresetPrompt() {
-  return "🧩 اختر مسار المحتوى: أنمي حديث، أنمي قديم، أو محتوى واقعي.";
-}
-
-function filterPresetKeyboardMarkup() {
-  return {
-    inline_keyboard: [
-      [{ text: "🌸 أنمي حديث — تنعيم مكاني", callback_data: "fpreset_modern-anime" }],
-      [{ text: "📜 أنمي قديم — توازن لوني + تنعيم", callback_data: "fpreset_old-anime" }],
-      [{ text: "🎬 محتوى واقعي — hqdn3d", callback_data: "fpreset_realistic" }],
-      [{ text: "🚫 إلغاء", callback_data: "cancel" }],
-    ],
-  };
-}
-
-function filterPresetLabel(preset) {
-  const labels = {
-    "modern-anime": "أنمي حديث — تنعيم مكاني بلا LUT",
-    "old-anime": "أنمي قديم — توازن لوني + تنعيم مكاني (بلا LUT)",
-    realistic: "محتوى واقعي — إزالة ضجيج خفيفة",
-    off: "بدون فلاتر",
-  };
-  return labels[preset] || labels.realistic;
-}
-
 async function sendEncodeMethodKeyboard(botToken, chatId) {
   await sendMessage(botToken, chatId, "🎛️ اختر طريقة ترميز AV1:", encodeMethodKeyboardMarkup());
 }
@@ -1277,7 +1071,6 @@ function encodeMethodKeyboardMarkup() {
     inline_keyboard: [
       [{ text: "🎚️ ضغط ذكي (CRF)", callback_data: "encmethod_crf" }],
       [{ text: "⚖️ حجم مضبوط (Two-Pass)", callback_data: "encmethod_twopass" }],
-      [{ text: "🎯 جودة تلقائية (Av1an)", callback_data: "encmethod_auto" }],
       [{ text: "🚫 إلغاء", callback_data: "cancel" }],
     ],
   };
