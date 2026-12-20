@@ -1,4 +1,4 @@
-name: Telegram Download (fixed)
+name: Telegram Compare Parallel
 
 on:
   workflow_dispatch:
@@ -15,7 +15,17 @@ env:
   TG_URL: ${{ inputs.url }}
 
 jobs:
-  download:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { workers: 2, chunk_kb: 128, label: "w2-c128" }
+          - { workers: 4, chunk_kb: 128, label: "w4-c128" }
+          - { workers: 6, chunk_kb: 128, label: "w6-c128" }
+          - { workers: 8, chunk_kb: 128, label: "w8-c128" }
+          - { workers: 6, chunk_kb: 64,  label: "w6-c64"  }
+          - { workers: 6, chunk_kb: 256, label: "w6-c256" }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
@@ -23,9 +33,15 @@ jobs:
           python-version: '3.11'
 
       - name: Install deps
-        run: pip install --upgrade pip && pip install telethon cryptg
+        run: |
+          pip install --upgrade pip
+          pip install telethon cryptg
 
       - name: Download
+        env:
+          WORKERS: ${{ matrix.workers }}
+          CHUNK_KB: ${{ matrix.chunk_kb }}
+          LABEL: ${{ matrix.label }}
         run: |
           python - <<'EOF'
           import asyncio, os, re, sys, time, traceback
@@ -33,60 +49,133 @@ jobs:
           from telethon.sessions import StringSession
 
           URL = os.environ["TG_URL"].strip()
+          WORKERS = int(os.environ["WORKERS"])
+          CHUNK = int(os.environ["CHUNK_KB"]) * 1024
+          LABEL = os.environ["LABEL"]
+
+          def write_result(speed, dur, size, status):
+              with open("speed.txt", "w") as f:
+                  f.write(f"{LABEL} {WORKERS} {os.environ['CHUNK_KB']} {speed:.2f} {dur:.2f} {size} {status}\n")
+
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
+          if not m:
+              print("ERROR: cannot parse URL:", URL)
+              write_result(0, 0, 0, "bad-url")
+              sys.exit(0)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
+          print(f"chat={chat} msg_id={msg_id} workers={WORKERS} chunk={CHUNK}")
+
+          async def download_parallel(client, document, out_path, num_workers, chunk_size):
+              size = document.size
+              with open(out_path, "wb") as f:
+                  f.truncate(size)
+              fd = os.open(out_path, os.O_WRONLY)
+              stride = chunk_size * num_workers
+
+              async def worker(start_offset):
+                  offset = start_offset
+                  while offset < size:
+                      async for chunk in client.iter_download(
+                          document,
+                          offset=offset,
+                          limit=chunk_size,
+                          request_size=chunk_size,
+                          stride=stride,
+                      ):
+                          os.pwrite(fd, chunk, offset)
+                          offset += stride
+
+              tasks = [worker(i * chunk_size) for i in range(num_workers)]
+              await asyncio.gather(*tasks)
+              os.close(fd)
 
           async def main():
-              client = TelegramClient(
-                  StringSession(os.environ["TG_SESSION"].strip()),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"],
-              )
-              await client.connect()
-              if not await client.is_user_authorized():
-                  print("ERROR: not authorized")
-                  return
-
-              msg = await client.get_messages(chat, ids=msg_id)
-              if not msg or not msg.document:
-                  print("ERROR: no document")
-                  return
-
-              out = "downloads/video.mp4"
-              os.makedirs("downloads", exist_ok=True)
-
-              print(f"Downloading: {msg.document.id} ({msg.document.size} bytes)")
-
-              # الطريقة 1: download_file مع part_size_kb
-              t0 = time.time()
+              client = None
               try:
-                  await client.download_file(
-                      msg.document,
-                      file=out,
-                      part_size_kb=128,
-                      parallel_limit=6,
+                  client = TelegramClient(
+                      StringSession(os.environ["TG_SESSION"].strip()),
+                      int(os.environ["TG_API_ID"]),
+                      os.environ["TG_API_HASH"],
                   )
-              except TypeError as e:
-                  print(f"download_file failed ({e}), trying iter_download...")
-                  # الطريقة 2: iter_download مع stride
-                  with open(out, "wb") as f:
-                      async for chunk in client.iter_download(
-                          msg.document,
-                          request_size=128*1024,
-                          stride=6,
-                      ):
-                          f.write(chunk)
-              dur = time.time() - t0
-              actual = os.path.getsize(out)
-              speed = actual / dur / 1048576 if dur > 0 else 0
-              print("==========================================")
-              print(f"Size     : {actual} bytes")
-              print(f"Duration : {dur:.2f} s")
-              print(f"Speed    : {speed:.2f} MB/s")
-              print("==========================================")
+                  await client.connect()
+                  if not await client.is_user_authorized():
+                      print("ERROR: not authorized")
+                      write_result(0, 0, 0, "not-auth")
+                      return
 
-              await client.disconnect()
+                  me = await client.get_me()
+                  print(f"Logged in as {me.first_name} id={me.id}")
+
+                  msg = await client.get_messages(chat, ids=msg_id)
+                  if not msg:
+                      print("ERROR: msg is None")
+                      write_result(0, 0, 0, "no-msg")
+                      return
+                  if not msg.document:
+                      print("ERROR: msg.document is None")
+                      write_result(0, 0, 0, "no-document")
+                      return
+
+                  size = msg.document.size
+                  print(f"Downloading: id={msg.document.id} size={size} bytes")
+
+                  out = f"downloads/{LABEL}.mp4"
+                  os.makedirs("downloads", exist_ok=True)
+
+                  t0 = time.time()
+                  await download_parallel(client, msg.document, out, WORKERS, CHUNK)
+                  dur = time.time() - t0
+                  actual = os.path.getsize(out)
+                  speed = actual / dur / 1048576 if dur > 0 else 0
+
+                  print("==========================================")
+                  print(f"Size     : {actual} bytes")
+                  print(f"Duration : {dur:.2f} s")
+                  print(f"Speed    : {speed:.2f} MB/s")
+                  print("==========================================")
+
+                  write_result(speed, dur, actual, "ok")
+
+              except Exception as e:
+                  print(f"EXCEPTION: {type(e).__name__}: {e}")
+                  traceback.print_exc()
+                  write_result(0, 0, 0, f"err-{type(e).__name__}")
+              finally:
+                  if client:
+                      try:
+                          await client.disconnect()
+                      except:
+                          pass
 
           asyncio.run(main())
           EOF
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speed-${{ matrix.label }}
+          path: speed.txt
+
+  report:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: speed-*
+          path: speeds
+
+      - name: Report
+        run: |
+          echo "=========================================="
+          echo "  TELEGRAM PARALLEL COMPARISON"
+          echo "=========================================="
+          printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "LABEL" "WORKERS" "CHUNK_KB" "SPEED_MB/S" "DURATION" "SIZE" "STATUS"
+          echo "----------------------------------------------------------------------"
+          for f in speeds/speed-*/speed.txt; do
+            [ -f "$f" ] || continue
+            read L W C S D A ST < "$f"
+            printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "$L" "$W" "$C" "$S" "$D" "$A" "$ST"
+          done
+          echo "=========================================="
