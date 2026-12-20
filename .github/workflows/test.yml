@@ -1,16 +1,105 @@
-name: Speed Test Matrix (4 runners)
+name: Smart Download + Speed Test
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'File URL (must support Range)'
+        required: true
+        type: string
 
 env:
-  URL: "https://dl1.neonbots.workers.dev/stream/715769?hash=3d1818&d=true"
-  PART_SIZE: 25000000   # 25 MB لكل runner
+  URL: ${{ inputs.url }}
 
 jobs:
+  # ===== 1) اكتشاف الحجم + حساب الأجزاء =====
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      size: ${{ steps.calc.outputs.size }}
+      parts: ${{ steps.calc.outputs.parts }}
+      size_mb: ${{ steps.calc.outputs.size_mb }}
+      part_mb: ${{ steps.calc.outputs.part_mb }}
+      range_ok: ${{ steps.check.outputs.range_ok }}
+    steps:
+      - name: Check headers (size + range support)
+        id: check
+        run: |
+          echo "=========================================="
+          echo "  SERVER CHECK"
+          echo "=========================================="
+          HEADERS=$(curl -sI "$URL")
+          echo "$HEADERS" | grep -iE 'accept-ranges|content-length|content-type' || true
+
+          SIZE=$(echo "$HEADERS" | awk 'tolower($1)=="content-length:"{print $2+0}')
+          RANGE=$(echo "$HEADERS" | grep -i 'accept-ranges' | grep -i bytes)
+
+          if [ -n "$RANGE" ]; then
+            echo "range_ok=true" >> $GITHUB_OUTPUT
+            echo ">>> Range support: YES"
+          else
+            echo "range_ok=false" >> $GITHUB_OUTPUT
+            echo ">>> Range support: NO (will use 1 part)"
+          fi
+
+          echo "size=$SIZE" >> $GITHUB_OUTPUT
+          echo ">>> File size: $(( SIZE / 1048576 )) MB"
+
+      - name: Calculate smart parts
+        id: calc
+        run: |
+          SIZE=${{ steps.check.outputs.size }}
+          RANGE_OK=${{ steps.check.outputs.range_ok }}
+          SIZE_MB=$(( SIZE / 1048576 ))
+
+          # لو مفيش Range، جزء واحد
+          if [ "$RANGE_OK" != "true" ]; then
+            PARTS=1
+            PART_MB=$SIZE_MB
+          else
+            # القواعد الذكية
+            if   [ $SIZE_MB -lt 30   ]; then PARTS=1
+            elif [ $SIZE_MB -lt 80   ]; then PARTS=2
+            elif [ $SIZE_MB -lt 200  ]; then PARTS=4
+            elif [ $SIZE_MB -lt 500  ]; then PARTS=8
+            elif [ $SIZE_MB -lt 1024 ]; then PARTS=12
+            else                             PARTS=16
+            fi
+
+            # تأكيد حجم الجزء بين 20 و 80 ميجا
+            PART_MB=$(( SIZE_MB / PARTS ))
+            if [ $PART_MB -lt 20 ] && [ $PARTS -gt 1 ]; then
+              PARTS=$(( SIZE_MB / 20 ))
+              [ $PARTS -lt 1 ] && PARTS=1
+            fi
+            if [ $PART_MB -gt 80 ]; then
+              PARTS=$(( SIZE_MB / 80 + 1 ))
+            fi
+            # حد أقصى 16
+            [ $PARTS -gt 16 ] && PARTS=16
+            PART_MB=$(( SIZE_MB / PARTS ))
+          fi
+
+          echo "size=$SIZE" >> $GITHUB_OUTPUT
+          echo "size_mb=$SIZE_MB" >> $GITHUB_OUTPUT
+          echo "parts=$PARTS" >> $GITHUB_OUTPUT
+          echo "part_mb=$PART_MB" >> $GITHUB_OUTPUT
+
+          echo "=========================================="
+          echo "  PLAN"
+          echo "=========================================="
+          echo "File size  : ${SIZE_MB} MB"
+          echo "Parts      : ${PARTS}"
+          echo "Each part  : ~${PART_MB} MB"
+          echo "Range OK   : ${RANGE_OK}"
+          echo "=========================================="
+
+  # ===== 2) التنزيل المتوازي + قياس السرعة =====
   download:
+    needs: plan
     strategy:
       matrix:
-        part: [0, 1, 2, 3]
+        part: ${{ fromJSON(format('[{0}]', join(range(0, fromJSON(needs.plan.outputs.parts)), ','))) }}
       fail-fast: false
     runs-on: ubuntu-latest
     steps:
@@ -19,32 +108,59 @@ jobs:
 
       - name: Download part ${{ matrix.part }}
         run: |
-          START=$(( ${{ matrix.part }} * $PART_SIZE ))
-          END=$(( START + $PART_SIZE - 1 ))
+          SIZE=${{ needs.plan.outputs.size }}
+          PARTS=${{ needs.plan.outputs.parts }}
+          PART_SIZE=$(( SIZE / PARTS ))
+          START=$(( ${{ matrix.part }} * PART_SIZE ))
+          END=$(( START + PART_SIZE - 1 ))
+          # آخر جزء ياخد الباقي
+          if [ ${{ matrix.part }} -eq $(( PARTS - 1 )) ]; then
+            END=$(( SIZE - 1 ))
+          fi
+
           echo "=========================================="
-          echo "  RUNNER ${{ matrix.part }}: bytes $START-$END"
+          echo "  RUNNER ${{ matrix.part }}"
+          echo "  bytes: $START-$END"
           echo "=========================================="
+
           T0=$(date +%s.%N)
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=$START-$END" \
-            -o part-${{ matrix.part }}.bin "$URL" || true
+
+          if [ $PARTS -eq 1 ]; then
+            # ملف صغير أو بدون Range
+            curl -L -o part.bin "$URL"
+          else
+            aria2c -x16 -s16 -k1M --file-allocation=none \
+              --summary-interval=0 --console-log-level=warn \
+              --header="Range: bytes=$START-$END" \
+              -o part.bin "$URL" || true
+          fi
+
           T1=$(date +%s.%N)
           DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          SIZE=$(stat -c%s part-${{ matrix.part }}.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.0f\", $SIZE/$DUR}")
-          MB=$(awk "BEGIN{printf \"%.2f\", $SPEED/1048576}")
-          echo ">>> Runner ${{ matrix.part }}: $MB MB/s (size=$SIZE, dur=${DUR}s)"
-          echo "PART_SPEED_BPS=$SPEED" >> $GITHUB_ENV
+          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
+          SPEED=$(awk "BEGIN{printf \"%.0f\", $ACTUAL/$DUR}")
+          SPEED_MB=$(awk "BEGIN{printf \"%.2f\", $SPEED/1048576}")
+
+          echo "------------------------------------------"
+          echo "Runner ${{ matrix.part }} result:"
+          echo "  Size    : $ACTUAL bytes"
+          echo "  Duration: ${DUR}s"
+          echo "  Speed   : ${SPEED_MB} MB/s"
+          echo "------------------------------------------"
+
+          echo "SPEED_MB=$SPEED_MB" >> $GITHUB_ENV
+          echo "DUR=$DUR" >> $GITHUB_ENV
+          echo "ACTUAL=$ACTUAL" >> $GITHUB_ENV
 
       - name: Upload part
         uses: actions/upload-artifact@v4
         with:
           name: part-${{ matrix.part }}
-          path: part-${{ matrix.part }}.bin
+          path: part.bin
 
-  compare:
-    needs: download
+  # ===== 3) الدمج + التقرير النهائي =====
+  merge:
+    needs: [plan, download]
     runs-on: ubuntu-latest
     steps:
       - name: Download all parts
@@ -52,18 +168,55 @@ jobs:
         with:
           path: parts
 
-      - name: Merge and compare
+      - name: Merge
         run: |
-          echo "=========================================="
-          echo "           FINAL COMPARISON"
-          echo "=========================================="
-          cat parts/part-0/* parts/part-1/* parts/part-2/* parts/part-3/* > full.bin
-          TOTAL=$(stat -c%s full.bin)
-          echo "Total downloaded: $TOTAL bytes"
+          PARTS=${{ needs.plan.outputs.parts }}
+          T0=$(date +%s.%N)
+          if [ $PARTS -eq 1 ]; then
+            cp parts/part-0/part.bin full.bin
+          else
+            for i in $(seq 0 $((PARTS - 1))); do
+              cat parts/part-$i/part.bin >> full.bin
+            done
+          fi
+          T1=$(date +%s.%N)
+          MERGE_DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
+
+          SIZE=$(stat -c%s full.bin)
+          echo "Merged size: $SIZE bytes"
+          echo "Merge time : ${MERGE_DUR}s"
+          echo "MERGE_DUR=$MERGE_DUR" >> $GITHUB_ENV
+          echo "FINAL_SIZE=$SIZE" >> $GITHUB_ENV
+
+      - name: Final report
+        run: |
+          SIZE_MB=${{ needs.plan.outputs.size_mb }}
+          PARTS=${{ needs.plan.outputs.parts }}
+          PART_MB=${{ needs.plan.outputs.part_mb }}
+          FINAL=${{ env.FINAL_SIZE }}
 
           echo ""
-          echo "Expected from 4 runners: 4 x 4.36 = 17.44 MB/s"
-          echo "Actual total: $(awk "BEGIN{printf \"%.2f\", $TOTAL/1048576/2}") MB/s (approx)"
+          echo "=========================================="
+          echo "         FINAL SPEED REPORT"
+          echo "=========================================="
+          echo "File size      : ${SIZE_MB} MB"
+          echo "Parts used     : ${PARTS}"
+          echo "Each part      : ~${PART_MB} MB"
+          echo "Downloaded     : ${FINAL} bytes"
+          echo "------------------------------------------"
           echo ""
-          echo ">>> If total is ~16-17 MB/s -> matrix works! <<<"
-          echo ">>> If total is ~4-5 MB/s  -> Worker throttles globally <<<"
+          echo ">>> Check the 'download' job logs above"
+          echo ">>> for each runner's speed (MB/s)."
+          echo ""
+          echo ">>> To get total throughput:"
+          echo ">>>   sum of all runners' speeds"
+          echo ""
+          echo ">>> Example (from earlier test):"
+          echo ">>>   4 runners x ~12 MB/s = ~48 MB/s total"
+          echo "=========================================="
+
+      - name: Upload full file
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-file
+          path: full.bin
