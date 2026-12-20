@@ -1,4 +1,4 @@
-name: TG Winner Retest (BBR + w6 + c256)
+name: TG Reproduce 5.51 (3 runs + TCP check)
 
 on:
   workflow_dispatch:
@@ -14,21 +14,25 @@ env:
   TG_URL: ${{ inputs.url }}
 
 jobs:
-  retest:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install --upgrade pip && pip install telethon cryptg
 
-      - name: Enable BBR + verify
+      - name: Install deps
+        run: |
+          pip install --upgrade pip
+          pip install telethon cryptg
+
+      - name: Enable BBR (explicit)
         run: |
           echo "=========================================="
-          echo "  TCP BEFORE"
+          echo "  BBR SETUP"
           echo "=========================================="
-          sysctl net.ipv4.tcp_congestion_control 2>/dev/null || true
-          sysctl net.core.rmem_max 2>/dev/null || true
+          echo "BEFORE:"
+          sysctl net.ipv4.tcp_congestion_control
           echo ""
 
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
@@ -39,20 +43,38 @@ jobs:
           sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
 
           echo ""
-          echo "=========================================="
-          echo "  TCP AFTER (must show 'bbr')"
-          echo "=========================================="
+          echo "AFTER:"
           sysctl net.ipv4.tcp_congestion_control
           sysctl net.ipv4.tcp_rmem
           sysctl net.ipv4.tcp_wmem
+          echo ""
+          echo "---"
+          echo "If AFTER is not 'bbr', BBR is NOT supported on this runner"
 
-      - name: Single download (winner config)
+      - name: 3 runs with TCP check
         run: |
           python - <<'EOF'
-          import asyncio, os, re, time
+          import asyncio, os, re, time, subprocess
           from telethon import TelegramClient
           from telethon.sessions import StringSession
 
+          # ===== TCP CHECK from inside Python =====
+          r = subprocess.run(
+              ["sysctl", "net.ipv4.tcp_congestion_control"],
+              capture_output=True, text=True
+          )
+          tcp_cc = r.stdout.strip()
+          print("==========================================")
+          print("  TCP CHECK (from python)")
+          print("==========================================")
+          print(tcp_cc)
+          if "bbr" in tcp_cc:
+              print(">>> BBR CONFIRMED ENABLED")
+          else:
+              print(">>> WARNING: BBR NOT ENABLED - results will be slow")
+          print()
+
+          # ===== Parse URL =====
           URL = os.environ["TG_URL"].strip()
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
           if not m:
@@ -61,13 +83,13 @@ jobs:
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
 
-          # ===== الفائز =====
+          # ===== Winner config =====
           WORKERS = 6
           CHUNK = 256 * 1024  # 256 KB
 
-          async def download_parallel(client, document, out_path, num_workers, chunk_size):
+          async def download_parallel(client, document, out_path):
               """
-              EXACT copy of the winner code:
+              EXACT winner code:
               - no break in iter_download
               - offset += stride after each yielded chunk
               """
@@ -75,7 +97,7 @@ jobs:
               with open(out_path, "wb") as f:
                   f.truncate(size)
               fd = os.open(out_path, os.O_WRONLY)
-              stride = chunk_size * num_workers
+              stride = CHUNK * WORKERS
 
               async def worker(start_offset):
                   offset = start_offset
@@ -83,25 +105,17 @@ jobs:
                       async for chunk in client.iter_download(
                           document,
                           offset=offset,
-                          limit=chunk_size,
-                          request_size=chunk_size,
+                          limit=CHUNK,
+                          request_size=CHUNK,
                           stride=stride,
                       ):
                           os.pwrite(fd, chunk, offset)
                           offset += stride
 
-              tasks = [worker(i * chunk_size) for i in range(num_workers)]
-              await asyncio.gather(*tasks)
+              await asyncio.gather(*[worker(i * CHUNK) for i in range(WORKERS)])
               os.close(fd)
 
           async def main():
-              print()
-              print("==========================================")
-              print("  TG WINNER RETEST (BBR + w6 + c256)")
-              print("==========================================")
-              print(f"workers    = {WORKERS}")
-              print(f"chunk_size = {CHUNK} bytes ({CHUNK//1024} KB)")
-
               client = TelegramClient(
                   StringSession(os.environ["TG_SESSION"].strip()),
                   int(os.environ["TG_API_ID"]),
@@ -113,7 +127,7 @@ jobs:
                   return
 
               me = await client.get_me()
-              print(f"logged in  = {me.first_name} (id={me.id})")
+              print(f"logged in: {me.first_name} (id={me.id})")
 
               msg = await client.get_messages(chat, ids=msg_id)
               if not msg or not msg.document:
@@ -127,43 +141,62 @@ jobs:
               print(f"session_dc  = {client.session.dc_id}")
               print(f"relay?      = {'YES' if doc.dc_id != client.session.dc_id else 'NO'}")
               print(f"size        = {doc.size} bytes ({doc.size/1048576:.2f} MB)")
+              print(f"workers     = {WORKERS}")
+              print(f"chunk       = {CHUNK} bytes ({CHUNK//1024} KB)")
+              print()
 
-              out = "downloads/video.mp4"
-              os.makedirs("downloads", exist_ok=True)
+              results = []
+              for run in range(1, 4):
+                  out = f"downloads/run{run}.mp4"
+                  os.makedirs("downloads", exist_ok=True)
+                  print(f">>> RUN {run} starting...")
+                  t0 = time.time()
+                  try:
+                      await download_parallel(client, doc, out)
+                      dur = time.time() - t0
+                      actual = os.path.getsize(out)
+                      speed = actual / dur / 1048576
+                      print(f"    RUN {run}: {speed:.2f} MB/s ({dur:.2f}s, {actual/1048576:.1f} MB)")
+                      results.append((run, speed, dur, "ok"))
+                  except Exception as e:
+                      import traceback
+                      print(f"    RUN {run}: FAILED ({type(e).__name__}: {e})")
+                      traceback.print_exc()
+                      results.append((run, 0, 0, f"err-{type(e).__name__}"))
+                  try:
+                      os.remove(out)
+                  except:
+                      pass
+                  if run < 3:
+                      print("    cooling down 10s...")
+                      await asyncio.sleep(10)
 
               print()
-              print(">>> Starting download (full file, no size limit)...")
-              t0 = time.time()
-              try:
-                  await download_parallel(client, doc, out, WORKERS, CHUNK)
-                  dur = time.time() - t0
-                  actual = os.path.getsize(out)
-                  speed = actual / dur / 1048576
+              print("==========================================")
+              print("  SUMMARY (3 runs, same config)")
+              print("==========================================")
+              ok = [r for r in results if r[3] == "ok"]
+              for run, speed, dur, status in results:
+                  print(f"  run {run}: {speed:6.2f} MB/s   {status}")
+              if ok:
+                  speeds = [r[1] for r in ok]
                   print()
-                  print("==========================================")
-                  print("  RESULT")
-                  print("==========================================")
-                  print(f"actual size : {actual} bytes ({actual/1048576:.2f} MB)")
-                  print(f"duration    : {dur:.2f} s")
-                  print(f"speed       : {speed:.2f} MB/s")
-                  print("==========================================")
+                  print(f"  min: {min(speeds):.2f} MB/s")
+                  print(f"  max: {max(speeds):.2f} MB/s")
+                  print(f"  avg: {sum(speeds)/len(speeds):.2f} MB/s")
                   print()
-                  print("  Compare with:")
-                  print(f"    previous winner (BBR+w6+c256) : 5.51 MB/s")
-                  print(f"    previous N=16                 : 2.15 MB/s")
-                  print(f"    previous N=4                  : 2.14 MB/s")
+                  print("  Compare:")
+                  print("    previous winner: 5.51 MB/s")
+                  print("    previous NOT reproduced: 2.53 MB/s")
                   print()
-                  if speed >= 4.5:
-                      print(f"  >>> REPRODUCED (~{speed:.2f} MB/s). Winner config is real.")
-                  elif speed >= 3.0:
-                      print(f"  >>> PARTIAL ({speed:.2f} MB/s). Some network variance.")
+                  avg = sum(speeds) / len(speeds)
+                  if avg >= 4.5:
+                      print(f"  >>> REPRODUCED (avg {avg:.2f}). Winner config is real.")
+                  elif avg >= 3.0:
+                      print(f"  >>> PARTIAL (avg {avg:.2f}). Network variance.")
                   else:
-                      print(f"  >>> NOT REPRODUCED ({speed:.2f} MB/s).")
-                      print(f"  >>> Something changed: BBR, network, or code path.")
-              except Exception as e:
-                  import traceback
-                  print(f"EXCEPTION: {type(e).__name__}: {e}")
-                  traceback.print_exc()
+                      print(f"  >>> NOT REPRODUCED (avg {avg:.2f}).")
+                      print("  >>> Check: BBR enabled? throttling? different time of day?")
 
               await client.disconnect()
 
