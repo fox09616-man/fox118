@@ -224,9 +224,9 @@ jobs:
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
               if chunk is not None: body['chunk']=str(chunk)
               if total is not None: body['total']=int(total)
-              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print(f'[progress] report failed: {getattr(e,"code",type(e).__name__)}',flush=True)
+              except Exception as e: print(f'[progress] report failed: {str(getattr(e,"code",type(e).__name__))}',flush=True)
           def update(text, force=False):
               global last_edit
               now=time.monotonic()
@@ -561,9 +561,9 @@ jobs:
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
               if chunk is not None: body['chunk']=str(chunk)
               if total is not None: body['total']=int(total)
-              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print('[progress] report failed: '+getattr(e,"code",type(e).__name__),flush=True)
+              except Exception as e: print('[progress] report failed: '+str(getattr(e,"code",type(e).__name__)),flush=True)
           for line in proc.stdout:
               if line.startswith('out_time_ms='):
                   try: seconds=int(line.split('=',1)[1])/1e6
@@ -639,9 +639,9 @@ jobs:
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
               if chunk is not None: body['chunk']=str(chunk)
               if total is not None: body['total']=int(total)
-              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as exc: print('[progress] report failed: '+getattr(exc,"code",type(exc).__name__),flush=True)
+              except Exception as exc: print('[progress] report failed: '+str(getattr(exc,"code",type(exc).__name__)),flush=True)
           if not root.is_dir():
               sys.exit("لم يتم إنشاء مجلد الاستخراج")
           files = sorted(p for p in root.rglob("*") if p.is_file())
@@ -830,7 +830,7 @@ jobs:
           [ -n "$PROGRESS_URL" ] || exit 0
           N=$(printf '%s' '${{ steps.segment.outputs.chunks }}' | jq 'length')
           curl -s --max-time 15 -X POST "$PROGRESS_URL" \
-            -H "X-Progress-Token: $PROGRESS_TOKEN" -H 'Content-Type: application/json' \
+            -H "User-Agent: Mozilla/5.0" -H "X-Progress-Token: $PROGRESS_TOKEN" -H 'Content-Type: application/json' \
             -d "{\"job_id\":\"$JOB_ID\",\"kind\":\"split\",\"percent\":0,\"total\":$N}" >/dev/null || true
 
       - name: رفع الجزء الخام 000
@@ -1032,9 +1032,9 @@ jobs:
               elif label=='pass 2': pct=50+percent/2
               else: pct=percent
               body={'job_id':JOB_ID,'kind':'encode','percent':max(0,min(100,int(pct))),'chunk':str(chunk)}
-              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print('[progress] report failed: '+getattr(e,"code",type(e).__name__),flush=True)
+              except Exception as e: print('[progress] report failed: '+str(getattr(e,"code",type(e).__name__)),flush=True)
           p=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0
           for line in p.stdout:
               if line.startswith('out_time_ms='):
@@ -1276,9 +1276,9 @@ jobs:
           def report(kind, percent):
               if not(PROGRESS_URL and JOB_ID): return
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
-              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print('[progress] report failed: '+getattr(e,"code",type(e).__name__),flush=True)
+              except Exception as e: print('[progress] report failed: '+str(getattr(e,"code",type(e).__name__)),flush=True)
           async def main():
               channel=os.environ.get('TG_CHANNEL_ID','').strip()
               if not channel: print('TG_CHANNEL_ID غير مضبوط في الأسرار',file=sys.stderr); return 1
@@ -1332,7 +1332,7 @@ jobs:
         run: |
           [ -n "$PROGRESS_URL" ] || exit 0
           curl -s --max-time 15 -X POST "$PROGRESS_URL" \
-            -H "X-Progress-Token: $PROGRESS_TOKEN" -H 'Content-Type: application/json' \
+            -H "User-Agent: Mozilla/5.0" -H "X-Progress-Token: $PROGRESS_TOKEN" -H 'Content-Type: application/json' \
             -d "{\"job_id\":\"$JOB_ID\",\"kind\":\"failed\",\"percent\":0}" >/dev/null || true
 
       - name: إرسال رابط السجل
