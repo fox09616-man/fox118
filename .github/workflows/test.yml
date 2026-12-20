@@ -1,4 +1,4 @@
-name: Telegram Compare Parallel
+name: Telegram Compare Round 2
 
 on:
   workflow_dispatch:
@@ -20,12 +20,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { workers: 2, chunk_kb: 128, label: "w2-c128" }
-          - { workers: 4, chunk_kb: 128, label: "w4-c128" }
-          - { workers: 6, chunk_kb: 128, label: "w6-c128" }
-          - { workers: 8, chunk_kb: 128, label: "w8-c128" }
-          - { workers: 6, chunk_kb: 64,  label: "w6-c64"  }
-          - { workers: 6, chunk_kb: 256, label: "w6-c256" }
+          - { workers: 6,  chunk_kb: 256,  label: "w6-c256"  }   # baseline
+          - { workers: 6,  chunk_kb: 512,  label: "w6-c512"  }
+          - { workers: 6,  chunk_kb: 1024, label: "w6-c1024" }
+          - { workers: 8,  chunk_kb: 256,  label: "w8-c256"  }
+          - { workers: 8,  chunk_kb: 512,  label: "w8-c512"  }
+          - { workers: 10, chunk_kb: 256,  label: "w10-c256" }
+          - { workers: 10, chunk_kb: 512,  label: "w10-c512" }
+          - { workers: 12, chunk_kb: 256,  label: "w12-c256" }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
@@ -58,10 +60,6 @@ jobs:
                   f.write(f"{LABEL} {WORKERS} {os.environ['CHUNK_KB']} {speed:.2f} {dur:.2f} {size} {status}\n")
 
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
-          if not m:
-              print("ERROR: cannot parse URL:", URL)
-              write_result(0, 0, 0, "bad-url")
-              sys.exit(0)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
           print(f"chat={chat} msg_id={msg_id} workers={WORKERS} chunk={CHUNK}")
@@ -99,42 +97,21 @@ jobs:
                       os.environ["TG_API_HASH"],
                   )
                   await client.connect()
-                  if not await client.is_user_authorized():
-                      print("ERROR: not authorized")
-                      write_result(0, 0, 0, "not-auth")
-                      return
-
-                  me = await client.get_me()
-                  print(f"Logged in as {me.first_name} id={me.id}")
-
                   msg = await client.get_messages(chat, ids=msg_id)
-                  if not msg:
-                      print("ERROR: msg is None")
-                      write_result(0, 0, 0, "no-msg")
-                      return
-                  if not msg.document:
-                      print("ERROR: msg.document is None")
+                  if not msg or not msg.document:
+                      print("ERROR: no document")
                       write_result(0, 0, 0, "no-document")
                       return
 
-                  size = msg.document.size
-                  print(f"Downloading: id={msg.document.id} size={size} bytes")
-
                   out = f"downloads/{LABEL}.mp4"
                   os.makedirs("downloads", exist_ok=True)
-
                   t0 = time.time()
                   await download_parallel(client, msg.document, out, WORKERS, CHUNK)
                   dur = time.time() - t0
                   actual = os.path.getsize(out)
-                  speed = actual / dur / 1048576 if dur > 0 else 0
+                  speed = actual / dur / 1048576
 
-                  print("==========================================")
-                  print(f"Size     : {actual} bytes")
-                  print(f"Duration : {dur:.2f} s")
-                  print(f"Speed    : {speed:.2f} MB/s")
-                  print("==========================================")
-
+                  print(f"{LABEL}: {speed:.2f} MB/s ({dur:.2f}s)")
                   write_result(speed, dur, actual, "ok")
 
               except Exception as e:
@@ -169,7 +146,7 @@ jobs:
       - name: Report
         run: |
           echo "=========================================="
-          echo "  TELEGRAM PARALLEL COMPARISON"
+          echo "  TELEGRAM ROUND 2: 512KB / 1024KB / 10+ workers"
           echo "=========================================="
           printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "LABEL" "WORKERS" "CHUNK_KB" "SPEED_MB/S" "DURATION" "SIZE" "STATUS"
           echo "----------------------------------------------------------------------"
