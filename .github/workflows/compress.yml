@@ -1,18 +1,32 @@
 name: ضغط الفيديو الشخصي الموحد (AV1)
+run-name: "job:${{ github.event.inputs.job_id }}"
+
+# متغيرات مشتركة لكل الخطوات. التقدم يُرسل إلى الـ Worker ويُعرّف بمعرّف العملية (job_id).
+env:
+  PROGRESS_URL: ${{ github.event.inputs.progress_url }}
+  JOB_ID: ${{ github.event.inputs.job_id }}
 
 on:
   workflow_dispatch:
     inputs:
+      job_id:
+        description: 'معرف العملية؛ يظهر في اسم التشغيل ويستعمله أمر الإلغاء.'
+        required: false
+        default: ''
+      progress_url:
+        description: 'عنوان الـ Worker لاستقبال التقدم (…/progress).'
+        required: false
+        default: ''
       message_id:
-        description: 'معرف رسالة الفيديو في تيليجرام؛ يترك فارغاً عند استخدام الرابط.'
+        description: 'معرف رسالة الملف في تيليجرام (فيديو/صوت/أرشيف)؛ يترك فارغاً عند استخدام الرابط.'
         required: false
         default: ''
       url:
-        description: 'رابط مباشر اختياري؛ يترك فارغاً عند استخدام فيديو تيليجرام.'
+        description: 'رابط مباشر اختياري (فيديو/صوت/أرشيف)؛ يترك فارغاً عند استخدام ملف تيليجرام.'
         required: false
         default: ''
       chat_id:
-        description: 'معرف الدردشة التي أرسلت الفيديو.'
+        description: 'معرف الدردشة التي أرسلت الملف.'
         required: true
       filename:
         description: 'الاسم النهائي، من دون امتداد.'
@@ -23,10 +37,6 @@ on:
         default: 'av1'
         type: choice
         options: ['av1', 'audio']
-      progress_message_id:
-        description: 'معرف رسالة التقدم في تيليجرام التي سيحررها سير العمل كل 10 ثوانٍ.'
-        required: false
-        default: ''
       preset:
         description: 'AV1: رقم من 0 إلى 13. يُهمَل عند اختيار audio.'
         required: true
@@ -170,16 +180,24 @@ jobs:
           echo "$HOME/codec-build/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$HOME/codec-build/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
+      - name: تفعيل BBR لتسريع التنزيل من تيليجرام
+        run: |
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr || echo "BBR: تعذر الضبط"
+          sudo sysctl -w net.core.rmem_max=33554432 || true
+          sudo sysctl -w net.core.wmem_max=33554432 || true
+          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432" || true
+          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432" || true
+          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0 || true
+          echo "TCP congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+
       - name: تحميل المصدر بفحص نوعه وتقدم حي
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           SOURCE_CHAT_ID: ${{ github.event.inputs.chat_id }}
           MESSAGE_ID: ${{ github.event.inputs.message_id }}
           VIDEO_URL: ${{ github.event.inputs.url }}
-          PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
         run: |
           set -euo pipefail
@@ -197,43 +215,40 @@ jobs:
           from pathlib import Path
           sys.excepthook=lambda typ,val,tb: print('[download] failed: '+typ.__name__,file=sys.stderr)
           URL=os.getenv('VIDEO_URL','').strip(); MID_ENV=os.getenv('MESSAGE_ID','').strip(); TG_RE=re.compile(r'^https?://(t\.me|telegram\.me|telegram\.dog)/',re.I)
-          TOKEN=os.getenv('BOT_TOKEN',''); CHAT=os.getenv('CHAT_ID','')
-          MID=[os.getenv('PROGRESS_MESSAGE_ID','') or None]
+          PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
           last_edit=0.0
-          def edit_or_send(text):
-              # يحاول تعديل رسالة التقدم الحالية؛ وإن فشل (محذوفة/ID فارغ) يرسل رسالة جديدة
-              # ويتابع التعديل عليها بدل أن تختفي كل التحديثات بصمت.
-              if not(TOKEN and CHAT): return
-              if MID[0]:
-                  payload=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
-                  req=urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=payload)
-                  try:
-                      urllib.request.urlopen(req,timeout=15).read()
-                      return
-                  except Exception as e:
-                      print(f'[progress] message edit failed: {type(e).__name__}; sending new message',flush=True)
-              payload=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
-              req=urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=payload)
-              try:
-                  resp=urllib.request.urlopen(req,timeout=15).read()
-                  new_id=json.loads(resp).get('result',{}).get('message_id')
-                  if new_id: MID[0]=new_id
-              except Exception as e:
-                  print(f'[progress] fallback send failed: {type(e).__name__}',flush=True)
+          PARALLEL_MIN_BYTES=80*1024*1024  # أقل من هذا الحجم: اتصال واحد
+          def report(kind, percent, chunk=None, total=None):
+              # يرسل النسبة إلى الـ Worker الذي يجمعها ويعدّل رسالة التقدم.
+              if not(PROGRESS_URL and JOB_ID): return
+              body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if chunk is not None: body['chunk']=str(chunk)
+              if total is not None: body['total']=int(total)
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              try: urllib.request.urlopen(req,timeout=15).read()
+              except Exception as e: print(f'[progress] report failed: {type(e).__name__}',flush=True)
           def update(text, force=False):
               global last_edit
               now=time.monotonic()
               if not force and now-last_edit<10: return
               last_edit=now
-              edit_or_send(text)
+              m=re.search(r'(\d{1,3})%',text)
+              pct=int(m.group(1)) if m else (100 if 'اكتمل' in text else 0)
+              report('download', pct)
               print('[progress] '+text.replace('\n',' '),flush=True)
           def pct_text(done,total):
               return f'{min(100,done*100//total)}% ({done}/{total} bytes)' if total else f'{done} bytes'
+          def pick_connections(total):
+              mb=total/1048576
+              if mb>500: return 16
+              if mb>200: return 8
+              if mb>80: return 4
+              return 1
           def download_direct(url,total):
               dest=Path('raw_input.mp4'); done=[0]; lock=threading.Lock()
               ranges=[]
               if total and total>0 and os.getenv('RANGE_CAPABLE')=='yes':
-                  n=min(4,total); step=(total+n-1)//n
+                  n=min(pick_connections(total),total); step=(total+n-1)//n
                   ranges=[(i*step,min(total-1,(i+1)*step-1),i) for i in range(n) if i*step<total]
               if len(ranges)>1 and hasattr(os,'pwrite'):
                   fd=os.open(dest,os.O_CREAT|os.O_RDWR|os.O_TRUNC,0o600)
@@ -263,7 +278,7 @@ jobs:
                               if attempt==2: raise
                               time.sleep(attempt+1)
                   try:
-                      with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,len(ranges))) as pool:
                           fs=[pool.submit(worker,*r) for r in ranges]
                           while any(not f.done() for f in fs):
                               time.sleep(1); update('تنزيل مباشر: '+pct_text(done[0],total))
@@ -329,6 +344,33 @@ jobs:
               opts={'outtmpl':dest,'format':'bestvideo+bestaudio/best','merge_output_format':'mp4','noplaylist':True,'concurrent_fragment_downloads':4,'progress_hooks':[hook],'quiet':True,'no_warnings':True}
               with yt_dlp.YoutubeDL(opts) as y: y.download([url])
               return Path(dest).is_file() and Path(dest).stat().st_size>0
+          async def parallel_download(client, doc, out_path, progress_cb, workers=6, chunk=256*1024):
+              size=doc.size
+              if not size: raise RuntimeError('حجم الملف غير معروف')
+              with open(out_path,'wb') as f: f.truncate(size)
+              fd=os.open(out_path,os.O_WRONLY)
+              stride=chunk*workers
+              state={'done':0}
+              async def worker(start):
+                  off=start
+                  while off<size:
+                      async for part in client.iter_download(doc,offset=off,limit=chunk,request_size=chunk,stride=stride):
+                          os.pwrite(fd,part,off)
+                          off+=stride
+                          state['done']+=len(part)
+                          progress_cb(state['done'],size)
+                          if off>=size: break
+              tasks=[asyncio.ensure_future(worker(i*chunk)) for i in range(workers)]
+              try:
+                  await asyncio.gather(*tasks)
+              except Exception:
+                  for t in tasks: t.cancel()
+                  await asyncio.gather(*tasks, return_exceptions=True)
+                  raise
+              finally:
+                  os.close(fd)
+              if state['done']!=size: raise RuntimeError(f"حجم متوازٍ غير مطابق: {state['done']}/{size}")
+              print(f"[tg] parallel download ok: {size/1048576:.1f} MB", flush=True)
           async def telegram():
               from telethon import TelegramClient
               from telethon.sessions import StringSession
@@ -339,10 +381,11 @@ jobs:
                   if len(parts)<2 or not parts[-1].isdigit(): return None,None
                   if parts[0]=='c' and len(parts)>=3 and parts[1].isdigit(): return PeerChannel(int(parts[1])),int(parts[-1])
                   return parts[0],int(parts[-1])
-              mode='bot' if MID_ENV else 'session'; session=StringSession() if mode=='bot' else StringSession(os.getenv('TG_SESSION',''))
-              client=TelegramClient(session,int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
-              await client.start(bot_token=os.getenv('BOT_TOKEN')) if mode=='bot' else await client.connect()
-              if mode=='session' and not await client.is_user_authorized(): raise RuntimeError('جلسة تيليجرام غير مصرح بها')
+              client=TelegramClient(StringSession(os.getenv('TG_SESSION','')),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
+              await client.connect()
+              if not await client.is_user_authorized(): raise RuntimeError('جلسة تيليجرام غير مصرح بها')
+              try: await client.get_dialogs(limit=100)
+              except Exception: pass
               peer,msgid=(int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)) if MID_ENV else link_target(URL)
               if peer is None: raise RuntimeError('رابط رسالة تيليجرام غير صالح')
               msg=await client.get_messages(peer,ids=msgid)
@@ -361,7 +404,16 @@ jobs:
               try:
                   for attempt in range(1,4):
                       try:
-                          result=await client.download_media(msg,file='raw_input.mp4',progress_callback=cb)
+                          if doc is not None and (doc.size or 0) >= PARALLEL_MIN_BYTES:
+                              try:
+                                  await parallel_download(client, doc, 'raw_input.mp4', cb)
+                                  result='raw_input.mp4'
+                              except Exception as pe:
+                                  print(f'[tg] التنزيل المتوازي فشل ({type(pe).__name__}: {str(pe)[:120]})، أعود للاتصال الواحد', flush=True)
+                                  Path('raw_input.mp4').unlink(missing_ok=True)
+                                  result=await client.download_media(msg,file='raw_input.mp4',progress_callback=cb)
+                          else:
+                              result=await client.download_media(msg,file='raw_input.mp4',progress_callback=cb)
                           if result and Path('raw_input.mp4').is_file() and Path('raw_input.mp4').stat().st_size>0: break
                           raise RuntimeError('تنزيل تيليجرام لم ينتج ملفًا')
                       except Exception:
@@ -483,7 +535,6 @@ jobs:
         env:
           CODEC: ${{ github.event.inputs.codec }}
           IS_ARCHIVE: ${{ steps.probe_source.outputs.is_archive }}
-          PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
@@ -498,30 +549,21 @@ jobs:
 
           run_audio_progress() {
             python3 - "$FFPROBE" "$FFMPEG" "$@" <<'PY'
-          import json,os,subprocess,sys,time,urllib.parse,urllib.request
+          import json,os,re,subprocess,sys,time,urllib.parse,urllib.request
           ffprobe,ffmpeg=sys.argv[1:3]; cmd=sys.argv[3:]
           try: duration=float(subprocess.check_output([ffprobe,'-v','error','-show_entries','format=duration','-of','csv=p=0','raw_input.mp4'],text=True).strip())
           except Exception: duration=0
           cmd=[ffmpeg,'-progress','pipe:1','-nostats']+cmd
           proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0
-          TOKEN=os.getenv('BOT_TOKEN'); CHAT=os.getenv('CHAT_ID')
-          MID=[os.getenv('PROGRESS_MESSAGE_ID') or None]
-          def edit(text):
-              if not(TOKEN and CHAT): return
-              if MID[0]:
-                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
-                  try:
-                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
-                      return
-                  except Exception as e:
-                      print('[progress] edit failed: '+type(e).__name__+'; sending new message',flush=True)
-              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
-              try:
-                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
-                  new_id=json.loads(resp).get('result',{}).get('message_id')
-                  if new_id: MID[0]=new_id
-              except Exception as e:
-                  print('[progress] fallback send failed: '+type(e).__name__,flush=True)
+          PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
+          def report(kind, percent, chunk=None, total=None):
+              if not(PROGRESS_URL and JOB_ID): return
+              body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if chunk is not None: body['chunk']=str(chunk)
+              if total is not None: body['total']=int(total)
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              try: urllib.request.urlopen(req,timeout=15).read()
+              except Exception as e: print('[progress] report failed: '+type(e).__name__,flush=True)
           for line in proc.stdout:
               if line.startswith('out_time_ms='):
                   try: seconds=int(line.split('=',1)[1])/1e6
@@ -529,10 +571,11 @@ jobs:
                   now=time.monotonic()
                   if now-last>=10:
                       last=now; percent=min(100,int(seconds/duration*100)) if duration>0 else 0
-                      text=f'ضغط الصوت: {percent}% من مدة المصدر'; print('[progress] '+text,flush=True); edit(text)
+                      print(f'[progress] ضغط الصوت: {percent}%',flush=True)
+                      report('encode', percent, '000', 1)
           rc=proc.wait()
           if rc: sys.exit(rc)
-          edit('اكتمل ضغط الصوت')
+          report('encode', 100, '000', 1)
           PY
           }
 
@@ -582,32 +625,23 @@ jobs:
           PY
             "$ARCHIVER" x -y -aoa -oarchive_source raw_input.mp4 >/dev/null
 
-            ARCHIVER="$ARCHIVER" FFMPEG="$FFMPEG" FFPROBE="$FFPROBE" PROGRESS_MESSAGE_ID="$PROGRESS_MESSAGE_ID" CHAT_ID="$CHAT_ID" BOT_TOKEN="$BOT_TOKEN" python3 - <<'PY'
-          import concurrent.futures, json, os, shutil, subprocess, sys, time, urllib.parse, urllib.request, zipfile
+            ARCHIVER="$ARCHIVER" FFMPEG="$FFMPEG" FFPROBE="$FFPROBE" python3 - <<'PY'
+          import concurrent.futures, json, os, shutil, subprocess, sys, time, urllib.request, zipfile
           from pathlib import Path
           root = Path("archive_source")
           output = Path("archive_output")
           bitrate = "14k"
           ffmpeg = os.environ.get("FFMPEG", "ffmpeg")
           ffprobe = os.environ.get("FFPROBE", "ffprobe")
-          TOKEN = os.getenv('BOT_TOKEN'); CHAT = os.getenv('CHAT_ID')
-          MID = [os.getenv('PROGRESS_MESSAGE_ID') or None]
-          def edit_or_send(text):
-              if not(TOKEN and CHAT): return
-              if MID[0]:
-                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
-                  try:
-                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
-                      return
-                  except Exception as exc:
-                      print('[progress] edit failed: '+type(exc).__name__+'; sending new message',flush=True)
-              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
-              try:
-                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
-                  new_id=json.loads(resp).get('result',{}).get('message_id')
-                  if new_id: MID[0]=new_id
-              except Exception as exc:
-                  print('[progress] fallback send failed: '+type(exc).__name__,flush=True)
+          PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
+          def report(kind, percent, chunk=None, total=None):
+              if not(PROGRESS_URL and JOB_ID): return
+              body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if chunk is not None: body['chunk']=str(chunk)
+              if total is not None: body['total']=int(total)
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              try: urllib.request.urlopen(req,timeout=15).read()
+              except Exception as exc: print('[progress] report failed: '+type(exc).__name__,flush=True)
           if not root.is_dir():
               sys.exit("لم يتم إنشاء مجلد الاستخراج")
           files = sorted(p for p in root.rglob("*") if p.is_file())
@@ -668,23 +702,24 @@ jobs:
                   now=time.monotonic()
                   if now-last_report>=10:
                       last_report=now; percent=completed*100//len(jobs)
-                      text=f'ضغط الأرشيف الصوتي: {percent}% من الملفات ({completed}/{len(jobs)})'
-                      print('[progress] '+text,flush=True)
-                      edit_or_send(text)
+                      print(f'[progress] ضغط الأرشيف الصوتي: {percent}%',flush=True)
+                      report('encode', percent, '000', 1)
           result_map = {source: dest for source, dest, _ in results}
           if len(result_map) != len(audio):
               sys.exit("بعض الملفات الصوتية لم تُعالج")
           zip_path = Path("audio_compressed.zip")
-          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+          import zipfile as _zf
+          with _zf.ZipFile(zip_path, "w", compression=_zf.ZIP_DEFLATED, compresslevel=6) as archive:
               for item in sorted(output.rglob("*")):
                   rel = item.relative_to(output).as_posix()
                   if item.is_dir():
                       archive.writestr(rel.rstrip("/") + "/", "")
                   elif item.is_file():
-                      method = zipfile.ZIP_STORED if item.suffix.lower() in {".opus", ".mp3", ".m4a", ".aac", ".ogg", ".flac"} else zipfile.ZIP_DEFLATED
+                      method = _zf.ZIP_STORED if item.suffix.lower() in {".opus", ".mp3", ".m4a", ".aac", ".ogg", ".flac"} else _zf.ZIP_DEFLATED
                       archive.write(item, rel, compress_type=method)
           if zip_path.stat().st_size == 0:
               sys.exit("الأرشيف الناتج فارغ")
+          report('encode', 100, '000', 1)
           print(f"Repacked ZIP: {len(audio)} audio files processed, {len(files)-len(audio)} other files preserved; {zip_path.stat().st_size} bytes")
           PY
             test -s audio_compressed.zip
@@ -788,6 +823,15 @@ jobs:
           test -s /tmp/chunks.txt
           CHUNKS_JSON=$(sed 's#^.*/chunk_##; s#\.mkv$##' /tmp/chunks.txt | jq -R . | jq -s -c .)
           echo "chunks=$CHUNKS_JSON" >> "$GITHUB_OUTPUT"
+
+      - name: إبلاغ عدد الأجزاء للواجهة
+        if: always() && steps.segment.outcome == 'success'
+        run: |
+          [ -n "$PROGRESS_URL" ] || exit 0
+          N=$(printf '%s' '${{ steps.segment.outputs.chunks }}' | jq 'length')
+          curl -s --max-time 15 -X POST "$PROGRESS_URL" \
+            -H "X-Progress-Token: $PROGRESS_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"job_id\":\"$JOB_ID\",\"kind\":\"split\",\"percent\":0,\"total\":$N}" >/dev/null || true
 
       - name: رفع الجزء الخام 000
         if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '000')
@@ -936,7 +980,6 @@ jobs:
           FRAME_RATE: ${{ github.event.inputs.frame_rate }}
           CHUNK_ID: ${{ matrix.chunk }}
           SOURCE_INFO: ${{ needs.split-video.outputs.source_info }}
-          PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
@@ -946,9 +989,6 @@ jobs:
           FFMPEG="$HOME/codec-build/bin/ffmpeg"; FFPROBE="$HOME/codec-build/bin/ffprobe"
           IN="chunks_raw/chunk_${CHUNK_ID}.mkv"; OUT_DIR=chunks_encoded; OUT_FILE="${OUT_DIR}/encoded_${CHUNK_ID}.mkv"
           mkdir -p "$OUT_DIR"; test -s "$IN"
-          # ملف يحمل معرف رسالة التقدم الحالي؛ يُحدَّث إن أُرسلت رسالة بديلة (مثلاً بين الـpass الأول والثاني).
-          MID_FILE="${RUNNER_TEMP:-/tmp}/progress_mid_${CHUNK_ID}.txt"
-          [ -f "$MID_FILE" ] || printf '%s' "$PROGRESS_MESSAGE_ID" > "$MID_FILE"
           [[ "$PRESET_INPUT" =~ ^([0-9]|1[0-3])$ ]] || { echo 'Invalid preset: expected 0-13' >&2; exit 1; }
           [[ "$FRAME_RATE" =~ ^(auto|[0-9]+(\.[0-9]+)?|[0-9]+/[0-9]+)$ ]] || { echo 'Invalid frame rate' >&2; exit 1; }
           if [ "$RESOLUTION" != auto ]; then
@@ -978,42 +1018,24 @@ jobs:
           elif [ "${IS_HDR:-false}" = true ]; then COLOR_ARGS=(-colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084)
           elif [ "${IS_BT2020:-false}" = true ]; then COLOR_ARGS=(-colorspace bt2020nc -color_primaries bt2020 -color_trc "${SRC_TRANSFER:-bt709}"); fi
           IN_DUR=$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$IN")
-          export PROGRESS_DURATION="$IN_DUR" PROGRESS_CHUNK="$CHUNK_ID" PROGRESS_MID_FILE="$MID_FILE" CHAT_ID BOT_TOKEN
+          export PROGRESS_DURATION="$IN_DUR" PROGRESS_CHUNK="$CHUNK_ID" CHAT_ID BOT_TOKEN
           run_progress() {
             python3 - "$PROGRESS_DURATION" "$PROGRESS_CHUNK" "$1" "${@:2}" <<'PY'
-          import json,os,subprocess,sys,time,urllib.parse,urllib.request
+          import json,os,subprocess,sys,time,urllib.request
           dur=float(sys.argv[1] or 0); chunk=sys.argv[2]; label=sys.argv[3]; cmd=sys.argv[4:]
           cmd=[cmd[0],'-progress','pipe:1','-nostats']+cmd[1:]
-          p=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0; t0=time.monotonic()
-          TOKEN=os.getenv('BOT_TOKEN'); CHAT=os.getenv('CHAT_ID')
-          MID_FILE=os.getenv('PROGRESS_MID_FILE')
-          def load_mid():
-              try:
-                  with open(MID_FILE) as f: v=f.read().strip()
-                  return v or None
-              except Exception: return None
-          def save_mid(v):
-              try:
-                  with open(MID_FILE,'w') as f: f.write(str(v or ''))
-              except Exception: pass
-          MID=[load_mid()]
-          def edit(text):
-              if not(TOKEN and CHAT): return
-              if MID[0]:
-                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
-                  try:
-                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
-                      return
-                  except Exception as e:
-                      print('[progress] edit failed: '+type(e).__name__+'; sending new message',flush=True)
-              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
-              try:
-                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
-                  new_id=json.loads(resp).get('result',{}).get('message_id')
-                  if new_id:
-                      MID[0]=new_id; save_mid(new_id)
-              except Exception as e:
-                  print('[progress] fallback send failed: '+type(e).__name__,flush=True)
+          PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
+          def report(percent):
+              # pass 1 يمثل النصف الأول من الجزء وpass 2 النصف الثاني، حتى لا تتراجع النسبة.
+              if not(PROGRESS_URL and JOB_ID): return
+              if label=='pass 1': pct=percent/2
+              elif label=='pass 2': pct=50+percent/2
+              else: pct=percent
+              body={'job_id':JOB_ID,'kind':'encode','percent':max(0,min(100,int(pct))),'chunk':str(chunk)}
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              try: urllib.request.urlopen(req,timeout=15).read()
+              except Exception as e: print('[progress] report failed: '+type(e).__name__,flush=True)
+          p=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0
           for line in p.stdout:
               if line.startswith('out_time_ms='):
                   try: sec=int(line.split('=',1)[1])/1e6
@@ -1021,11 +1043,11 @@ jobs:
                   now=time.monotonic()
                   if now-last>=10:
                       last=now; percent=min(100,int(sec/dur*100)) if dur>0 else 0
-                      msg=f'الضغط — الجزء {chunk} ({label}): {percent}% من هذا الجزء'
-                      print('[progress] '+msg,flush=True); edit(msg)
+                      print(f'[progress] الضغط — الجزء {chunk} ({label}): {percent}%',flush=True)
+                      report(percent)
           rc=p.wait()
           if rc: sys.exit(rc)
-          edit(f'اكتمل الضغط — الجزء {chunk}')
+          report(100 if label!='pass 1' else 100)
           PY
           }
           case "$ENCODE_METHOD" in
@@ -1235,7 +1257,6 @@ jobs:
           TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ github.event.inputs.chat_id }}
-          PROGRESS_MESSAGE_ID: ${{ github.event.inputs.progress_message_id }}
           FINAL_FILE_NAME: ${{ steps.naming.outputs.final_file_name }}
           DURATION_FMT: ${{ steps.videoinfo.outputs.duration_fmt }}
           ACTUAL_RES: ${{ steps.videoinfo.outputs.actual_res }}
@@ -1248,27 +1269,16 @@ jobs:
           CAPTION=$(printf '📁 %s\n📐 %s\n⏱ %s\n🔊 %s' "$FINAL_FILE_NAME" "$ACTUAL_RES" "$DURATION_FMT" "$ACTUAL_ABR")
           export CAPTION
           "$HOME/.venvs/telegram/bin/python" <<'PYEOF'
-          import asyncio, json, os, sys, time, urllib.parse, urllib.request
+          import asyncio, json, os, sys, time, urllib.request
           from telethon import TelegramClient
           from telethon.sessions import StringSession
-          TOKEN=os.getenv('BOT_TOKEN'); CHAT=os.getenv('CHAT_ID')
-          MID=[os.getenv('PROGRESS_MESSAGE_ID') or None]
-          def edit(text):
-              if not(TOKEN and CHAT): return
-              if MID[0]:
-                  data=urllib.parse.urlencode({'chat_id':CHAT,'message_id':MID[0],'text':text}).encode()
-                  try:
-                      urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/editMessageText',data=data),timeout=15).read()
-                      return
-                  except Exception as e:
-                      print('[progress] message edit failed: '+type(e).__name__+'; sending new message',flush=True)
-              data=urllib.parse.urlencode({'chat_id':CHAT,'text':text}).encode()
-              try:
-                  resp=urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage',data=data),timeout=15).read()
-                  new_id=json.loads(resp).get('result',{}).get('message_id')
-                  if new_id: MID[0]=new_id
-              except Exception as e:
-                  print('[progress] fallback send failed: '+type(e).__name__,flush=True)
+          PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
+          def report(kind, percent):
+              if not(PROGRESS_URL and JOB_ID): return
+              body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
+              try: urllib.request.urlopen(req,timeout=15).read()
+              except Exception as e: print('[progress] report failed: '+type(e).__name__,flush=True)
           async def main():
               channel=os.environ.get('TG_CHANNEL_ID','').strip()
               if not channel: print('TG_CHANNEL_ID غير مضبوط في الأسرار',file=sys.stderr); return 1
@@ -1283,18 +1293,18 @@ jobs:
                       now=time.monotonic()
                       if now-last[0]>=10:
                           last[0]=now; total=total or size; percent=min(100,current*100//total) if total else 0
-                          text=f'رفع الملف: {percent}% ({current}/{total} bytes)'
-                          print('[progress] '+text,flush=True); edit(text)
-                  edit('بدء رفع الملف إلى تيليجرام')
+                          print(f'[progress] رفع الملف: {percent}%',flush=True)
+                          report('upload', percent)
+                  report('upload', 0)
                   await client.send_file(int(channel),path,caption=os.environ['CAPTION'],force_document=True,progress_callback=progress)
-                  edit('اكتمل الإرسال.\n' + os.environ['CAPTION'])
+                  report('upload', 100)
                   print('File upload completed')
                   return 0
               finally: await client.disconnect()
           sys.exit(asyncio.run(main()))
           PYEOF
 
-          # ضمان أخير: رسالة اكتمال جديدة مستقلة تمامًا عن نجاح أو فشل أي تعديل سابق،
+          # ضمان أخير: رسالة اكتمال جديدة مستقلة تمامًا عن نجاح أو فشل أي تحديث سابق،
           # بنفس أسلوب الكود القديم المضمون — تصل طالما BOT_TOKEN وCHAT_ID صحيحين.
           FINAL_MESSAGE=$(printf '✅ تم الضغط وإرسال الملف بنجاح!\n%s' "$CAPTION")
           curl --fail --silent --show-error \
@@ -1318,6 +1328,13 @@ jobs:
       ) }}
     runs-on: ubuntu-24.04
     steps:
+      - name: إبلاغ الواجهة بالفشل
+        run: |
+          [ -n "$PROGRESS_URL" ] || exit 0
+          curl -s --max-time 15 -X POST "$PROGRESS_URL" \
+            -H "X-Progress-Token: $PROGRESS_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"job_id\":\"$JOB_ID\",\"kind\":\"failed\",\"percent\":0}" >/dev/null || true
+
       - name: إرسال رابط السجل
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
