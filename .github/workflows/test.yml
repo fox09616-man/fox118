@@ -1,86 +1,69 @@
-name: Speed Test 100MB
+name: Speed Test Matrix (4 runners)
 
 on: workflow_dispatch
 
 env:
   URL: "https://dl1.neonbots.workers.dev/stream/715769?hash=3d1818&d=true"
+  PART_SIZE: 25000000   # 25 MB لكل runner
 
 jobs:
-  test:
+  download:
+    strategy:
+      matrix:
+        part: [0, 1, 2, 3]
+      fail-fast: false
     runs-on: ubuntu-latest
     steps:
       - name: Install aria2
         run: sudo apt-get update && sudo apt-get install -y aria2
 
-      - name: Check server support
+      - name: Download part ${{ matrix.part }}
         run: |
+          START=$(( ${{ matrix.part }} * $PART_SIZE ))
+          END=$(( START + $PART_SIZE - 1 ))
           echo "=========================================="
-          echo "  SERVER HEADERS"
+          echo "  RUNNER ${{ matrix.part }}: bytes $START-$END"
           echo "=========================================="
-          curl -sI "$URL" | grep -iE 'accept-ranges|content-length|content-type' || true
-          echo ""
-
-      # ===== 1) اتصال واحد =====
-      - name: Test 1 connection
-        run: |
-          echo "=========================================="
-          echo "  TEST 1: SINGLE CONNECTION"
-          echo "=========================================="
-          SPEED1=$(curl -L -r 0-99999999 -o /dev/null -w '%{speed_download}' "$URL")
-          MB1=$(awk "BEGIN{printf \"%.2f\", $SPEED1/1048576}")
-          echo "SPEED1_BPS=$SPEED1" >> $GITHUB_ENV
-          echo "SPEED1_MB=$MB1" >> $GITHUB_ENV
-          echo ">>> Single-connection: $MB1 MB/s"
-
-      # ===== 2) ١٦ اتصال =====
-      - name: Test 16 connections
-        run: |
-          echo "=========================================="
-          echo "  TEST 2: 16 CONNECTIONS"
-          echo "=========================================="
-          rm -f test.bin
-          START=$(date +%s.%N)
+          T0=$(date +%s.%N)
           aria2c -x16 -s16 -k1M --file-allocation=none \
             --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=0-99999999" \
-            -o test.bin "$URL" || true
-          END=$(date +%s.%N)
-          DUR=$(awk "BEGIN{printf \"%.2f\", $END-$START}")
-          SIZE=$(stat -c%s test.bin 2>/dev/null || echo 0)
-          SPEED2=$(awk "BEGIN{printf \"%.0f\", $SIZE/$DUR}")
-          MB2=$(awk "BEGIN{printf \"%.2f\", $SPEED2/1048576}")
-          echo "SPEED2_BPS=$SPEED2" >> $GITHUB_ENV
-          echo "SPEED2_MB=$MB2" >> $GITHUB_ENV
-          echo "Duration: ${DUR}s, Size: $SIZE bytes"
-          echo ">>> 16-connection: $MB2 MB/s"
+            --header="Range: bytes=$START-$END" \
+            -o part-${{ matrix.part }}.bin "$URL" || true
+          T1=$(date +%s.%N)
+          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
+          SIZE=$(stat -c%s part-${{ matrix.part }}.bin 2>/dev/null || echo 0)
+          SPEED=$(awk "BEGIN{printf \"%.0f\", $SIZE/$DUR}")
+          MB=$(awk "BEGIN{printf \"%.2f\", $SPEED/1048576}")
+          echo ">>> Runner ${{ matrix.part }}: $MB MB/s (size=$SIZE, dur=${DUR}s)"
+          echo "PART_SPEED_BPS=$SPEED" >> $GITHUB_ENV
 
-      # ===== 3) المقارنة =====
-      - name: Compare results
+      - name: Upload part
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: part-${{ matrix.part }}.bin
+
+  compare:
+    needs: download
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all parts
+        uses: actions/download-artifact@v4
+        with:
+          path: parts
+
+      - name: Merge and compare
         run: |
-          S1=${{ env.SPEED1_BPS }}
-          S2=${{ env.SPEED2_BPS }}
-          M1=${{ env.SPEED1_MB }}
-          M2=${{ env.SPEED2_MB }}
-          RATIO=$(awk "BEGIN{printf \"%.2f\", $S2/$S1}")
+          echo "=========================================="
+          echo "           FINAL COMPARISON"
+          echo "=========================================="
+          cat parts/part-0/* parts/part-1/* parts/part-2/* parts/part-3/* > full.bin
+          TOTAL=$(stat -c%s full.bin)
+          echo "Total downloaded: $TOTAL bytes"
 
           echo ""
-          echo "=========================================="
-          echo "           FINAL RESULT"
-          echo "=========================================="
-          printf "1  connection : %s MB/s\n" "$M1"
-          printf "16 connections: %s MB/s\n" "$M2"
-          echo "------------------------------------------"
-          printf "Speedup ratio : x%s\n" "$RATIO"
-          echo "=========================================="
+          echo "Expected from 4 runners: 4 x 4.36 = 17.44 MB/s"
+          echo "Actual total: $(awk "BEGIN{printf \"%.2f\", $TOTAL/1048576/2}") MB/s (approx)"
           echo ""
-
-          if awk "BEGIN{exit !($RATIO >= 3)}"; then
-            echo ">>> RESULT: x3 or more -> aria2c alone is enough."
-            echo ">>> The bottleneck is a single connection (BDP)."
-          elif awk "BEGIN{exit !($RATIO >= 1.5)}"; then
-            echo ">>> RESULT: x1.5 - x2 -> partial gain."
-            echo ">>> Try the 4-runner matrix next."
-          else
-            echo ">>> RESULT: x1 or less -> server throttling per IP."
-            echo ">>> Need a different route (new runner / CDN / new IP)."
-          fi
+          echo ">>> If total is ~16-17 MB/s -> matrix works! <<<"
+          echo ">>> If total is ~4-5 MB/s  -> Worker throttles globally <<<"
