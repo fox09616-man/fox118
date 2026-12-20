@@ -1,4 +1,4 @@
-name: TG 100MB Systematic
+name: TG Diagnose (DC + RTT + Parallel)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ env:
   TG_URL: ${{ inputs.url }}
 
 jobs:
-  test:
+  diag:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
@@ -22,154 +22,104 @@ jobs:
           python-version: '3.11'
       - run: pip install --upgrade pip && pip install telethon cryptg
 
-      - name: Run 100MB tests
+      - name: Runner location
+        run: |
+          echo "=== RUNNER LOCATION ==="
+          curl -s https://ipinfo.io/json | head -20 || true
+          echo ""
+
+      - name: Cloudflare baseline
+        run: |
+          echo "=== CLOUDFLARE BASELINE (100MB) ==="
+          curl -s -o /dev/null -w "speed: %{speed_download} B/s\n" \
+            "https://speed.cloudflare.com/__down?bytes=100000000" || true
+
+      - name: DC RTT + Download test
         run: |
           python - <<'EOF'
-          import asyncio, os, re, time, subprocess
+          import asyncio, os, re, time, socket
           from telethon import TelegramClient
           from telethon.sessions import StringSession
-          from telethon.network import (
-              ConnectionTcpFull,
-              ConnectionTcpIntermediate,
-              ConnectionTcpObfuscated,
-          )
+
+          DCS = {1:"149.154.175.53", 2:"149.154.167.51", 3:"149.154.175.100",
+                 4:"149.154.167.91", 5:"91.108.56.130"}
+
+          print("=== RTT TO TELEGRAM DCs ===")
+          for dc, ip in DCS.items():
+              ts = []
+              for _ in range(5):
+                  s = socket.socket()
+                  t = time.time()
+                  try:
+                      s.settimeout(3)
+                      s.connect((ip, 443))
+                      ts.append((time.time() - t) * 1000)
+                  except Exception:
+                      pass
+                  finally:
+                      s.close()
+              if ts:
+                  print(f"DC{dc} {ip:15} min={min(ts):6.1f} ms  avg={sum(ts)/len(ts):6.1f} ms")
 
           URL = os.environ["TG_URL"].strip()
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
 
-          SIZE = 100 * 1024 * 1024
-          session_str = os.environ["TG_SESSION"].strip()
-          api_id = int(os.environ["TG_API_ID"])
-          api_hash = os.environ["TG_API_HASH"]
-
-          async def download_parallel(client, document, out_path, num_workers, chunk_size, max_bytes):
-              size = min(document.size, max_bytes)
-              with open(out_path, "wb") as f:
-                  f.truncate(size)
-              fd = os.open(out_path, os.O_WRONLY)
-              stride = chunk_size * num_workers
-              async def worker(start_offset):
-                  offset = start_offset
-                  while offset < size:
-                      async for chunk in client.iter_download(
-                          document, offset=offset, limit=chunk_size,
-                          request_size=chunk_size, stride=stride,
-                      ):
-                          os.pwrite(fd, chunk, offset)
-                          offset += stride
-              tasks = [worker(i * chunk_size) for i in range(num_workers)]
-              await asyncio.gather(*tasks)
-              os.close(fd)
-
-          async def run_test(label, workers=6, chunk_kb=256, connection=ConnectionTcpFull, bbr=False):
-              try:
-                  if bbr:
-                      subprocess.run(["sudo", "sysctl", "-w", "net.ipv4.tcp_congestion_control=bbr"], check=False, capture_output=True)
-                  else:
-                      subprocess.run(["sudo", "sysctl", "-w", "net.ipv4.tcp_congestion_control=cubic"], check=False, capture_output=True)
-              except Exception:
-                  pass
-
-              client = TelegramClient(
-                  StringSession(session_str), api_id, api_hash, connection=connection
-              )
-              out = f"downloads/{label}.mp4"
-              os.makedirs("downloads", exist_ok=True)
-              try:
-                  await client.connect()
-                  msg = await client.get_messages(chat, ids=msg_id)
-                  t0 = time.time()
-                  await download_parallel(client, msg.document, out, workers, chunk_kb * 1024, SIZE)
-                  dur = time.time() - t0
-                  actual = os.path.getsize(out)
-                  speed = actual / dur / 1048576
-                  print(f"  >>> {label}: {speed:.2f} MB/s ({dur:.2f}s, {actual/1048576:.1f} MB)", flush=True)
-                  return (label, speed, dur, actual, "ok")
-              except Exception as e:
-                  print(f"  >>> {label}: FAILED ({type(e).__name__}: {e})", flush=True)
-                  return (label, 0, 0, 0, f"err-{type(e).__name__}")
-              finally:
-                  try: await client.disconnect()
-                  except: pass
-                  try: os.remove(out)
-                  except: pass
-
           async def main():
-              print("="*70)
-              print(f"  100 MB SYSTEMATIC TESTS ({SIZE/1048576:.0f} MB each)")
-              print("="*70)
+              client = TelegramClient(
+                  StringSession(os.environ["TG_SESSION"].strip()),
+                  int(os.environ["TG_API_ID"]),
+                  os.environ["TG_API_HASH"],
+              )
+              await client.connect()
+              msg = await client.get_messages(chat, ids=msg_id)
+              doc = msg.document
+              size = doc.size
+              dc_id = doc.dc_id
+              session_dc = client.session.dc_id
+              print(f"\n=== FILE INFO ===")
+              print(f"dc_id        = {dc_id}")
+              print(f"session_dc   = {session_dc}")
+              print(f"size         = {size} bytes ({size/1048576:.1f} MB)")
+              print(f"relay?       = {'YES' if dc_id != session_dc else 'NO'}")
 
-              results = []
+              async def download_n(n):
+                  stride = max(4096, (size // n) // 4096 * 4096)
+                  async def part(i):
+                      off = i * stride
+                      end = size if i == n - 1 else min((i + 1) * stride, size)
+                      got = 0
+                      async for ch in client.iter_download(doc, offset=off, limit=end - off, dc_id=dc_id):
+                          got += len(ch)
+                      return got
+                  t = time.time()
+                  total = sum(await asyncio.gather(*[part(i) for i in range(n)]))
+                  dt = time.time() - t
+                  speed = total / dt / 1048576
+                  print(f"N={n:2d}  {total/1048576:7.1f} MB in {dt:5.1f}s  ->  {speed:5.2f} MB/s")
+                  return speed
 
-              # [1] baseline (start reference)
-              print("\n[1/7] baseline (default TCP, Full mode, w6 c256)")
-              results.append(await run_test("baseline_1"))
-              await asyncio.sleep(5)
+              print(f"\n=== PARALLEL TEST (same file, dc_id={dc_id}) ===")
+              s1 = await download_n(1)
+              s2 = await download_n(4)
+              s3 = await download_n(16)
 
-              # [2] BBR
-              print("\n[2/7] BBR TCP (w6 c256, Full mode)")
-              results.append(await run_test("bbr", bbr=True))
-              await asyncio.sleep(5)
-
-              # [3] baseline reset (throttling check)
-              print("\n[3/7] baseline reset (check throttling drift)")
-              results.append(await run_test("baseline_2"))
-              await asyncio.sleep(5)
-
-              # [4] TCPIntermediate
-              print("\n[4/7] ConnectionTcpIntermediate")
-              results.append(await run_test("intermediate", connection=ConnectionTcpIntermediate))
-              await asyncio.sleep(5)
-
-              # [5] TCPObfuscated
-              print("\n[5/7] ConnectionTcpObfuscated")
-              results.append(await run_test("obfuscated", connection=ConnectionTcpObfuscated))
-              await asyncio.sleep(5)
-
-              # [6] more workers
-              print("\n[6/7] w8 c256 (more workers)")
-              results.append(await run_test("w8-c256", workers=8))
-              await asyncio.sleep(5)
-
-              # [7] bigger chunk
-              print("\n[7/7] w6 c512 (bigger chunk)")
-              results.append(await run_test("w6-c512", chunk_kb=512))
-
-              print("\n" + "="*70)
-              print("  RESULTS")
-              print("="*70)
-              print(f"{'LABEL':<16} {'SPEED_MB/S':<12} {'DURATION':<10} {'SIZE_MB':<10} {'STATUS':<15}")
-              print("-"*70)
-              for label, speed, dur, size, status in results:
-                  print(f"{label:<16} {speed:<12.2f} {dur:<10.2f} {size/1048576:<10.1f} {status:<15}")
-              print("="*70)
-
-              print("\n  INTERPRETATION:")
-              b1 = next((r[1] for r in results if r[0] == "baseline_1"), 0)
-              b2 = next((r[1] for r in results if r[0] == "baseline_2"), 0)
-
-              if b1 > 0 and b2 > 0:
-                  if b2 >= b1 * 0.9:
-                      print(f"  baseline_1={b1:.2f} -> baseline_2={b2:.2f}: NO throttling during test")
-                  else:
-                      drop = (1 - b2/b1) * 100
-                      print(f"  baseline_1={b1:.2f} -> baseline_2={b2:.2f}: THROTTLING DETECTED ({drop:.0f}% drop)")
-
-              print(f"\n  Previous 1.39GB baseline: 5.18 MB/s")
-              if b1 > 5.18 * 1.15:
-                  print(f"  >>> 100MB is {b1/5.18:.2f}x FASTER than 1.39GB => size-based throttling EXISTS")
-              elif b1 < 5.18 * 0.85:
-                  print(f"  >>> 100MB is {b1/5.18:.2f}x SLOWER than 1.39GB => warmup/setup overhead")
+              print(f"\n=== INTERPRETATION ===")
+              if dc_id == session_dc:
+                  print("session_dc == dc_id -> NO relay (direct)")
               else:
-                  print(f"  >>> 100MB ≈ 1.39GB (both ~5.2) => NO size-based throttling")
+                  print(f"session_dc={session_dc} != dc_id={dc_id} -> RELAY (2 hops)")
 
-              print("\n  Best config overall:")
-              ok_results = [r for r in results if r[4] == "ok"]
-              if ok_results:
-                  best = max(ok_results, key=lambda r: r[1])
-                  print(f"  >>> {best[0]}: {best[1]:.2f} MB/s")
+              ratio = s3 / s1 if s1 > 0 else 0
+              if ratio >= 3:
+                  print(f"N=1 -> N=16 ratio = {ratio:.1f}x -> parallel works, serial was the issue")
+              elif ratio >= 1.5:
+                  print(f"N=1 -> N=16 ratio = {ratio:.1f}x -> partial gain")
+              else:
+                  print(f"N=1 -> N=16 ratio = {ratio:.1f}x -> NO gain, bottleneck is elsewhere")
+
+              await client.disconnect()
 
           asyncio.run(main())
           EOF
