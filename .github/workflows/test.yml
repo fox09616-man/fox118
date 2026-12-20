@@ -1,25 +1,34 @@
-name: TG Diagnose
+name: Telegram Download (fixed)
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Telegram message URL'
+        required: true
+        type: string
 
 env:
   TG_API_ID: ${{ secrets.TG_API_ID }}
   TG_API_HASH: ${{ secrets.TG_API_HASH }}
   TG_SESSION: ${{ secrets.TG_SESSION }}
-  TG_URL: https://t.me/c/3582303388/342
+  TG_URL: ${{ inputs.url }}
 
 jobs:
-  diag:
+  download:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install telethon cryptg
-      - name: Diagnose
+
+      - name: Install deps
+        run: pip install --upgrade pip && pip install telethon cryptg
+
+      - name: Download
         run: |
           python - <<'EOF'
-          import asyncio, os, re, sys, traceback
+          import asyncio, os, re, sys, time, traceback
           from telethon import TelegramClient
           from telethon.sessions import StringSession
 
@@ -27,59 +36,57 @@ jobs:
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
-          print(f"chat={chat} msg_id={msg_id}")
 
           async def main():
-              client = None
+              client = TelegramClient(
+                  StringSession(os.environ["TG_SESSION"].strip()),
+                  int(os.environ["TG_API_ID"]),
+                  os.environ["TG_API_HASH"],
+              )
+              await client.connect()
+              if not await client.is_user_authorized():
+                  print("ERROR: not authorized")
+                  return
+
+              msg = await client.get_messages(chat, ids=msg_id)
+              if not msg or not msg.document:
+                  print("ERROR: no document")
+                  return
+
+              out = "downloads/video.mp4"
+              os.makedirs("downloads", exist_ok=True)
+
+              print(f"Downloading: {msg.document.id} ({msg.document.size} bytes)")
+
+              # الطريقة 1: download_file مع part_size_kb
+              t0 = time.time()
               try:
-                  print("STEP 1: create client")
-                  client = TelegramClient(
-                      StringSession(os.environ["TG_SESSION"].strip()),
-                      int(os.environ["TG_API_ID"]),
-                      os.environ["TG_API_HASH"],
-                  )
-                  print("STEP 2: connect")
-                  await client.connect()
-                  print(f"STEP 3: authorized={await client.is_user_authorized()}")
-                  me = await client.get_me()
-                  print(f"STEP 4: me={me.first_name} (@{me.username}) id={me.id}")
-
-                  print(f"STEP 5: get_messages({chat}, {msg_id})")
-                  msg = await client.get_messages(chat, ids=msg_id)
-                  print(f"STEP 6: msg={msg}")
-                  if not msg:
-                      print("msg is None -> not a member? wrong chat? wrong msg?")
-                      return
-
-                  print(f"STEP 7: msg.media={msg.media}")
-                  print(f"STEP 8: msg.document={msg.document}")
-                  print(f"STEP 9: msg.media class={type(msg.media).__name__}")
-
-                  # جرّب download_file مع msg.document
-                  print("STEP 10: download_file(msg.document, ...)")
-                  import time
-                  t0 = time.time()
                   await client.download_file(
                       msg.document,
-                      file="downloads/test.bin",
-                      chunk_size=128*1024,
-                      parallel_limit=2,
+                      file=out,
+                      part_size_kb=128,
+                      parallel_limit=6,
                   )
-                  dur = time.time() - t0
-                  import os as _os
-                  _os.makedirs("downloads", exist_ok=True)
-                  actual = _os.path.getsize("downloads/test.bin")
-                  print(f"STEP 11: OK {actual} bytes in {dur:.2f}s = {actual/dur/1048576:.2f} MB/s")
+              except TypeError as e:
+                  print(f"download_file failed ({e}), trying iter_download...")
+                  # الطريقة 2: iter_download مع stride
+                  with open(out, "wb") as f:
+                      async for chunk in client.iter_download(
+                          msg.document,
+                          request_size=128*1024,
+                          stride=6,
+                      ):
+                          f.write(chunk)
+              dur = time.time() - t0
+              actual = os.path.getsize(out)
+              speed = actual / dur / 1048576 if dur > 0 else 0
+              print("==========================================")
+              print(f"Size     : {actual} bytes")
+              print(f"Duration : {dur:.2f} s")
+              print(f"Speed    : {speed:.2f} MB/s")
+              print("==========================================")
 
-              except Exception as e:
-                  print(f"EXCEPTION: {type(e).__name__}: {e}")
-                  traceback.print_exc()
-              finally:
-                  if client:
-                      try:
-                          await client.disconnect()
-                      except:
-                          pass
+              await client.disconnect()
 
           asyncio.run(main())
           EOF
