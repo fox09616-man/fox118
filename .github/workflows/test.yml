@@ -22,7 +22,7 @@ jobs:
       part_mb: ${{ steps.calc.outputs.part_mb }}
       range_ok: ${{ steps.check.outputs.range_ok }}
     steps:
-      - name: Check headers (size + range support)
+      - name: Check headers
         id: check
         run: |
           echo "=========================================="
@@ -39,46 +39,39 @@ jobs:
             echo ">>> Range support: YES"
           else
             echo "range_ok=false" >> $GITHUB_OUTPUT
-            echo ">>> Range support: NO (will use 1 part)"
+            echo ">>> Range support: NO"
           fi
 
           echo "size=$SIZE" >> $GITHUB_OUTPUT
           echo ">>> File size: $(( SIZE / 1048576 )) MB"
 
-      - name: Calculate smart parts
+      - name: Calculate parts
         id: calc
         run: |
           SIZE=${{ steps.check.outputs.size }}
           RANGE_OK=${{ steps.check.outputs.range_ok }}
           SIZE_MB=$(( SIZE / 1048576 ))
 
-          # لو مفيش Range، جزء واحد
-          if [ "$RANGE_OK" != "true" ]; then
+          if [ "$RANGE_OK" != "true" ] || [ $SIZE_MB -lt 30 ]; then
             PARTS=1
-            PART_MB=$SIZE_MB
-          else
-            # القواعد الذكية
-            if   [ $SIZE_MB -lt 30   ]; then PARTS=1
-            elif [ $SIZE_MB -lt 80   ]; then PARTS=2
-            elif [ $SIZE_MB -lt 200  ]; then PARTS=4
-            elif [ $SIZE_MB -lt 500  ]; then PARTS=8
-            elif [ $SIZE_MB -lt 1024 ]; then PARTS=12
-            else                             PARTS=16
-            fi
-
-            # تأكيد حجم الجزء بين 20 و 80 ميجا
-            PART_MB=$(( SIZE_MB / PARTS ))
-            if [ $PART_MB -lt 20 ] && [ $PARTS -gt 1 ]; then
-              PARTS=$(( SIZE_MB / 20 ))
-              [ $PARTS -lt 1 ] && PARTS=1
-            fi
-            if [ $PART_MB -gt 80 ]; then
-              PARTS=$(( SIZE_MB / 80 + 1 ))
-            fi
-            # حد أقصى 16
-            [ $PARTS -gt 16 ] && PARTS=16
-            PART_MB=$(( SIZE_MB / PARTS ))
+          elif [ $SIZE_MB -lt 80   ]; then PARTS=2
+          elif [ $SIZE_MB -lt 200  ]; then PARTS=4
+          elif [ $SIZE_MB -lt 500  ]; then PARTS=8
+          elif [ $SIZE_MB -lt 1024 ]; then PARTS=12
+          else                             PARTS=16
           fi
+
+          # تأكيد حجم الجزء
+          PART_MB=$(( SIZE_MB / PARTS ))
+          if [ $PART_MB -lt 20 ] && [ $PARTS -gt 1 ]; then
+            PARTS=$(( SIZE_MB / 20 ))
+            [ $PARTS -lt 1 ] && PARTS=1
+          fi
+          if [ $PART_MB -gt 80 ] && [ $PARTS -lt 16 ]; then
+            PARTS=$(( SIZE_MB / 80 + 1 ))
+          fi
+          [ $PARTS -gt 16 ] && PARTS=16
+          PART_MB=$(( SIZE_MB / PARTS ))
 
           echo "size=$SIZE" >> $GITHUB_OUTPUT
           echo "size_mb=$SIZE_MB" >> $GITHUB_OUTPUT
@@ -94,26 +87,31 @@ jobs:
           echo "Range OK   : ${RANGE_OK}"
           echo "=========================================="
 
-  # ===== 2) التنزيل المتوازي + قياس السرعة =====
+  # ===== 2) التنزيل المتوازي =====
   download:
     needs: plan
     strategy:
-      matrix:
-        part: ${{ fromJSON(format('[{0}]', join(range(0, fromJSON(needs.plan.outputs.parts)), ','))) }}
       fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-latest
     steps:
+      - name: Skip (not needed)
+        if: ${{ matrix.part >= fromJSON(needs.plan.outputs.parts) }}
+        run: echo "Skipping part ${{ matrix.part }} (only ${{ needs.plan.outputs.parts }} parts needed)"
+
       - name: Install aria2
+        if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
         run: sudo apt-get update && sudo apt-get install -y aria2
 
       - name: Download part ${{ matrix.part }}
+        if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
         run: |
           SIZE=${{ needs.plan.outputs.size }}
           PARTS=${{ needs.plan.outputs.parts }}
           PART_SIZE=$(( SIZE / PARTS ))
           START=$(( ${{ matrix.part }} * PART_SIZE ))
           END=$(( START + PART_SIZE - 1 ))
-          # آخر جزء ياخد الباقي
           if [ ${{ matrix.part }} -eq $(( PARTS - 1 )) ]; then
             END=$(( SIZE - 1 ))
           fi
@@ -126,7 +124,6 @@ jobs:
           T0=$(date +%s.%N)
 
           if [ $PARTS -eq 1 ]; then
-            # ملف صغير أو بدون Range
             curl -L -o part.bin "$URL"
           else
             aria2c -x16 -s16 -k1M --file-allocation=none \
@@ -148,17 +145,14 @@ jobs:
           echo "  Speed   : ${SPEED_MB} MB/s"
           echo "------------------------------------------"
 
-          echo "SPEED_MB=$SPEED_MB" >> $GITHUB_ENV
-          echo "DUR=$DUR" >> $GITHUB_ENV
-          echo "ACTUAL=$ACTUAL" >> $GITHUB_ENV
-
       - name: Upload part
+        if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
         uses: actions/upload-artifact@v4
         with:
           name: part-${{ matrix.part }}
           path: part.bin
 
-  # ===== 3) الدمج + التقرير النهائي =====
+  # ===== 3) الدمج =====
   merge:
     needs: [plan, download]
     runs-on: ubuntu-latest
@@ -181,42 +175,21 @@ jobs:
           fi
           T1=$(date +%s.%N)
           MERGE_DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-
           SIZE=$(stat -c%s full.bin)
           echo "Merged size: $SIZE bytes"
           echo "Merge time : ${MERGE_DUR}s"
-          echo "MERGE_DUR=$MERGE_DUR" >> $GITHUB_ENV
-          echo "FINAL_SIZE=$SIZE" >> $GITHUB_ENV
 
       - name: Final report
         run: |
-          SIZE_MB=${{ needs.plan.outputs.size_mb }}
-          PARTS=${{ needs.plan.outputs.parts }}
-          PART_MB=${{ needs.plan.outputs.part_mb }}
-          FINAL=${{ env.FINAL_SIZE }}
-
           echo ""
           echo "=========================================="
           echo "         FINAL SPEED REPORT"
           echo "=========================================="
-          echo "File size      : ${SIZE_MB} MB"
-          echo "Parts used     : ${PARTS}"
-          echo "Each part      : ~${PART_MB} MB"
-          echo "Downloaded     : ${FINAL} bytes"
+          echo "File size  : ${{ needs.plan.outputs.size_mb }} MB"
+          echo "Parts used : ${{ needs.plan.outputs.parts }}"
+          echo "Each part  : ~${{ needs.plan.outputs.part_mb }} MB"
           echo "------------------------------------------"
-          echo ""
-          echo ">>> Check the 'download' job logs above"
-          echo ">>> for each runner's speed (MB/s)."
-          echo ""
-          echo ">>> To get total throughput:"
-          echo ">>>   sum of all runners' speeds"
-          echo ""
-          echo ">>> Example (from earlier test):"
-          echo ">>>   4 runners x ~12 MB/s = ~48 MB/s total"
+          echo ">>> Check 'download' job logs for each"
+          echo ">>> runner's speed (MB/s)."
+          echo ">>> Total throughput = sum of all runners"
           echo "=========================================="
-
-      - name: Upload full file
-        uses: actions/upload-artifact@v4
-        with:
-          name: full-file
-          path: full.bin
