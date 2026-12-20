@@ -1,4 +1,4 @@
-name: Telegram Compare (6 configs)
+name: Telegram Compare (fixed)
 
 on:
   workflow_dispatch:
@@ -42,7 +42,7 @@ jobs:
           LABEL: ${{ matrix.label }}
         run: |
           python - <<'EOF'
-          import asyncio, os, re, sys, time
+          import asyncio, os, re, sys, time, traceback
           from telethon import TelegramClient
           from telethon.sessions import StringSession
 
@@ -51,56 +51,83 @@ jobs:
           CHUNK = int(os.environ["CHUNK_KB"]) * 1024
           LABEL = os.environ["LABEL"]
 
+          def write_result(speed, dur, size, status):
+              with open("speed.txt", "w") as f:
+                  f.write(f"{LABEL} {PARALLEL} {os.environ['CHUNK_KB']} {speed:.2f} {dur:.2f} {size} {status}\n")
+
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
           if not m:
-              print("ERROR: cannot parse URL")
-              sys.exit(1)
+              print("ERROR: cannot parse URL:", URL)
+              write_result(0, 0, 0, "bad-url")
+              sys.exit(0)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
+          print(f"chat={chat} msg_id={msg_id} parallel={PARALLEL} chunk={CHUNK}")
 
           async def main():
-              client = TelegramClient(
-                  StringSession(os.environ["TG_SESSION"].strip()),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"],
-              )
-              await client.connect()
-              if not await client.is_user_authorized():
-                  print("ERROR: session not authorized")
-                  sys.exit(1)
-
-              msg = await client.get_messages(chat, ids=msg_id)
-              if not msg or not msg.media:
-                  print("ERROR: no media")
-                  sys.exit(1)
-
-              out = f"downloads/{LABEL}.bin"
-              os.makedirs("downloads", exist_ok=True)
-
-              t0 = time.time()
               try:
+                  client = TelegramClient(
+                      StringSession(os.environ["TG_SESSION"].strip()),
+                      int(os.environ["TG_API_ID"]),
+                      os.environ["TG_API_HASH"],
+                  )
+                  await client.connect()
+                  if not await client.is_user_authorized():
+                      print("ERROR: session not authorized")
+                      write_result(0, 0, 0, "not-auth")
+                      return
+                  me = await client.get_me()
+                  print(f"Logged in as {me.first_name} (@{me.username}) id={me.id}")
+
+                  msg = await client.get_messages(chat, ids=msg_id)
+                  print(f"msg = {msg}")
+                  if not msg:
+                      print("ERROR: msg is None")
+                      write_result(0, 0, 0, "no-msg")
+                      return
+                  if not msg.media:
+                      print("ERROR: msg.media is None")
+                      write_result(0, 0, 0, "no-media")
+                      return
+                  print(f"media type: {type(msg.media).__name__}")
+                  if msg.document:
+                      print(f"document: name={msg.document.name if hasattr(msg.document,'name') else '?'} size={getattr(msg.document,'size',0)}")
+                  else:
+                      print("ERROR: msg.document is None")
+                      write_result(0, 0, 0, "no-document")
+                      return
+
+                  out = f"downloads/{LABEL}.bin"
+                  os.makedirs("downloads", exist_ok=True)
+                  t0 = time.time()
+                  # استخدم msg.document مباشرة
                   await client.download_file(
-                      msg.media.document,
+                      msg.document,
                       file=out,
                       chunk_size=CHUNK,
                       parallel_limit=PARALLEL,
                   )
                   dur = time.time() - t0
                   actual = os.path.getsize(out)
-                  speed = actual / dur / 1048576
+                  speed = actual / dur / 1048576 if dur > 0 else 0
                   print(f"OK {LABEL}: {speed:.2f} MB/s ({actual} bytes in {dur:.2f}s)")
-                  with open("speed.txt", "w") as f:
-                      f.write(f"{LABEL} {PARALLEL} {os.environ['CHUNK_KB']} {speed:.2f} {dur:.2f} {actual}\n")
+                  write_result(speed, dur, actual, "ok")
+
               except Exception as e:
-                  print(f"FAIL {LABEL}: {e}")
-                  with open("speed.txt", "w") as f:
-                      f.write(f"{LABEL} {PARALLEL} {os.environ['CHUNK_KB']} 0.00 0.00 0\n")
-              await client.disconnect()
+                  print(f"EXCEPTION: {type(e).__name__}: {e}")
+                  traceback.print_exc()
+                  write_result(0, 0, 0, f"err-{type(e).__name__}")
+              finally:
+                  try:
+                      await client.disconnect()
+                  except:
+                      pass
 
           asyncio.run(main())
           EOF
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: speed-${{ matrix.label }}
           path: speed.txt
@@ -117,15 +144,13 @@ jobs:
       - name: Report
         run: |
           echo "=========================================="
-          echo "  TELEGRAM PARALLEL COMPARISON"
+          echo "  TELEGRAM COMPARISON (with status)"
           echo "=========================================="
-          printf "%-10s %-8s %-8s %-12s %-10s\n" "LABEL" "PARALLEL" "CHUNK_KB" "SPEED_MB/S" "DURATION"
-          echo "------------------------------------------"
+          printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "LABEL" "PARALLEL" "CHUNK_KB" "SPEED_MB/S" "DURATION" "SIZE" "STATUS"
+          echo "----------------------------------------------------------------------"
           for f in speeds/speed-*/speed.txt; do
             [ -f "$f" ] || continue
-            read L P C S D A < "$f"
-            printf "%-10s %-8s %-8s %-12s %-10s\n" "$L" "$P" "$C" "$S" "$D"
+            read L P C S D A ST < "$f"
+            printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "$L" "$P" "$C" "$S" "$D" "$A" "$ST"
           done
-          echo "=========================================="
-          echo "Best: highest SPEED_MB/S"
           echo "=========================================="
