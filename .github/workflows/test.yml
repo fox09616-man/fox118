@@ -1,0 +1,86 @@
+name: Speed Test 100MB
+
+on: workflow_dispatch
+
+env:
+  URL: "https://dl1.neonbots.workers.dev/stream/715769?hash=3d1818&d=true"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install aria2
+        run: sudo apt-get update && sudo apt-get install -y aria2
+
+      - name: Check server support
+        run: |
+          echo "=========================================="
+          echo "  SERVER HEADERS"
+          echo "=========================================="
+          curl -sI "$URL" | grep -iE 'accept-ranges|content-length|content-type' || true
+          echo ""
+
+      # ===== 1) اتصال واحد =====
+      - name: Test 1 connection
+        run: |
+          echo "=========================================="
+          echo "  TEST 1: SINGLE CONNECTION"
+          echo "=========================================="
+          SPEED1=$(curl -L -r 0-99999999 -o /dev/null -w '%{speed_download}' "$URL")
+          MB1=$(awk "BEGIN{printf \"%.2f\", $SPEED1/1048576}")
+          echo "SPEED1_BPS=$SPEED1" >> $GITHUB_ENV
+          echo "SPEED1_MB=$MB1" >> $GITHUB_ENV
+          echo ">>> Single-connection: $MB1 MB/s"
+
+      # ===== 2) ١٦ اتصال =====
+      - name: Test 16 connections
+        run: |
+          echo "=========================================="
+          echo "  TEST 2: 16 CONNECTIONS"
+          echo "=========================================="
+          rm -f test.bin
+          START=$(date +%s.%N)
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            --header="Range: bytes=0-99999999" \
+            -o test.bin "$URL" || true
+          END=$(date +%s.%N)
+          DUR=$(awk "BEGIN{printf \"%.2f\", $END-$START}")
+          SIZE=$(stat -c%s test.bin 2>/dev/null || echo 0)
+          SPEED2=$(awk "BEGIN{printf \"%.0f\", $SIZE/$DUR}")
+          MB2=$(awk "BEGIN{printf \"%.2f\", $SPEED2/1048576}")
+          echo "SPEED2_BPS=$SPEED2" >> $GITHUB_ENV
+          echo "SPEED2_MB=$MB2" >> $GITHUB_ENV
+          echo "Duration: ${DUR}s, Size: $SIZE bytes"
+          echo ">>> 16-connection: $MB2 MB/s"
+
+      # ===== 3) المقارنة =====
+      - name: Compare results
+        run: |
+          S1=${{ env.SPEED1_BPS }}
+          S2=${{ env.SPEED2_BPS }}
+          M1=${{ env.SPEED1_MB }}
+          M2=${{ env.SPEED2_MB }}
+          RATIO=$(awk "BEGIN{printf \"%.2f\", $S2/$S1}")
+
+          echo ""
+          echo "=========================================="
+          echo "           FINAL RESULT"
+          echo "=========================================="
+          printf "1  connection : %s MB/s\n" "$M1"
+          printf "16 connections: %s MB/s\n" "$M2"
+          echo "------------------------------------------"
+          printf "Speedup ratio : x%s\n" "$RATIO"
+          echo "=========================================="
+          echo ""
+
+          if awk "BEGIN{exit !($RATIO >= 3)}"; then
+            echo ">>> RESULT: x3 or more -> aria2c alone is enough."
+            echo ">>> The bottleneck is a single connection (BDP)."
+          elif awk "BEGIN{exit !($RATIO >= 1.5)}"; then
+            echo ">>> RESULT: x1.5 - x2 -> partial gain."
+            echo ">>> Try the 4-runner matrix next."
+          else
+            echo ">>> RESULT: x1 or less -> server throttling per IP."
+            echo ">>> Need a different route (new runner / CDN / new IP)."
+          fi
