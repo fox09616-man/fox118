@@ -1,4 +1,4 @@
-name: TG Diagnose Fixed (N=1/4/16 + BBR)
+name: TG Winner Retest (BBR + w6 + c256)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ env:
   TG_URL: ${{ inputs.url }}
 
 jobs:
-  diag:
+  retest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
@@ -22,25 +22,31 @@ jobs:
           python-version: '3.11'
       - run: pip install --upgrade pip && pip install telethon cryptg
 
-      - name: Enable BBR
+      - name: Enable BBR + verify
         run: |
-          echo "=== TCP BEFORE ==="
+          echo "=========================================="
+          echo "  TCP BEFORE"
+          echo "=========================================="
           sysctl net.ipv4.tcp_congestion_control 2>/dev/null || true
+          sysctl net.core.rmem_max 2>/dev/null || true
+          echo ""
+
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
           sudo sysctl -w net.core.rmem_max=33554432
           sudo sysctl -w net.core.wmem_max=33554432
           sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
           sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
           sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
-          echo "=== TCP AFTER ==="
+
+          echo ""
+          echo "=========================================="
+          echo "  TCP AFTER (must show 'bbr')"
+          echo "=========================================="
           sysctl net.ipv4.tcp_congestion_control
+          sysctl net.ipv4.tcp_rmem
+          sysctl net.ipv4.tcp_wmem
 
-      - name: Runner location
-        run: |
-          echo "=== RUNNER LOCATION ==="
-          curl -s https://ipinfo.io/json | head -20 || true
-
-      - name: Run test
+      - name: Single download (winner config)
         run: |
           python - <<'EOF'
           import asyncio, os, re, time
@@ -55,49 +61,46 @@ jobs:
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
 
-          CHUNK = 256 * 1024  # 256 KB per request (must be <= 1MB and divisible by 4KB)
+          # ===== الفائز =====
+          WORKERS = 6
+          CHUNK = 256 * 1024  # 256 KB
 
-          async def download_n(client, doc, n, chunk_size=CHUNK):
+          async def download_parallel(client, document, out_path, num_workers, chunk_size):
               """
-              Download the whole file using n parallel workers.
-              Each worker fetches chunk_size bytes, then jumps stride = chunk_size * n.
+              EXACT copy of the winner code:
+              - no break in iter_download
+              - offset += stride after each yielded chunk
               """
-              size = doc.size
-              dc_id = doc.dc_id
-              stride = chunk_size * n
+              size = document.size
+              with open(out_path, "wb") as f:
+                  f.truncate(size)
+              fd = os.open(out_path, os.O_WRONLY)
+              stride = chunk_size * num_workers
 
-              async def worker(i):
-                  offset = i * chunk_size
-                  total = 0
+              async def worker(start_offset):
+                  offset = start_offset
                   while offset < size:
-                      limit = min(chunk_size, size - offset)
-                      # limit must be <= 1MB and divisible by 4KB
-                      limit = (limit // 4096) * 4096
-                      if limit == 0:
-                          break
-                      async for ch in client.iter_download(
-                          doc,
+                      async for chunk in client.iter_download(
+                          document,
                           offset=offset,
-                          limit=limit,
+                          limit=chunk_size,
                           request_size=chunk_size,
                           stride=stride,
-                          dc_id=dc_id,
                       ):
-                          total += len(ch)
-                          break  # iter_download yields one chunk per request here
-                      offset += stride
-                  return total
+                          os.pwrite(fd, chunk, offset)
+                          offset += stride
 
-              t0 = time.time()
-              totals = await asyncio.gather(*[worker(i) for i in range(n)])
-              dt = time.time() - t0
-              total = sum(totals)
-              return total, dt
+              tasks = [worker(i * chunk_size) for i in range(num_workers)]
+              await asyncio.gather(*tasks)
+              os.close(fd)
 
           async def main():
-              print("=" * 70)
-              print("  TG DIAGNOSE — N=1 / N=4 / N=16  (BBR enabled)")
-              print("=" * 70)
+              print()
+              print("==========================================")
+              print("  TG WINNER RETEST (BBR + w6 + c256)")
+              print("==========================================")
+              print(f"workers    = {WORKERS}")
+              print(f"chunk_size = {CHUNK} bytes ({CHUNK//1024} KB)")
 
               client = TelegramClient(
                   StringSession(os.environ["TG_SESSION"].strip()),
@@ -110,70 +113,57 @@ jobs:
                   return
 
               me = await client.get_me()
-              print(f"Logged in as {me.first_name} (id={me.id})")
+              print(f"logged in  = {me.first_name} (id={me.id})")
 
               msg = await client.get_messages(chat, ids=msg_id)
               if not msg or not msg.document:
-                  print("ERROR: no document in message")
+                  print("ERROR: no document")
                   return
 
               doc = msg.document
-              size = doc.size
-              dc_id = doc.dc_id
-              session_dc = client.session.dc_id
-
               print()
               print("=== FILE INFO ===")
-              print(f"dc_id       = {dc_id}")
-              print(f"session_dc  = {session_dc}")
-              print(f"relay?      = {'YES' if dc_id != session_dc else 'NO'}")
-              print(f"size        = {size} bytes ({size/1048576:.2f} MB)")
-              print(f"chunk_size  = {CHUNK} bytes ({CHUNK//1024} KB)")
+              print(f"dc_id       = {doc.dc_id}")
+              print(f"session_dc  = {client.session.dc_id}")
+              print(f"relay?      = {'YES' if doc.dc_id != client.session.dc_id else 'NO'}")
+              print(f"size        = {doc.size} bytes ({doc.size/1048576:.2f} MB)")
 
-              results = {}
-              for n in (1, 4, 16):
+              out = "downloads/video.mp4"
+              os.makedirs("downloads", exist_ok=True)
+
+              print()
+              print(">>> Starting download (full file, no size limit)...")
+              t0 = time.time()
+              try:
+                  await download_parallel(client, doc, out, WORKERS, CHUNK)
+                  dur = time.time() - t0
+                  actual = os.path.getsize(out)
+                  speed = actual / dur / 1048576
                   print()
-                  print(f"--- N={n} ---")
-                  t0 = time.time()
-                  try:
-                      total, dt = await download_n(client, doc, n)
-                      speed = total / dt / 1048576 if dt > 0 else 0
-                      print(f"  total={total} bytes in {dt:.2f}s -> {speed:.2f} MB/s")
-                      results[n] = speed
-                  except Exception as e:
-                      import traceback
-                      print(f"  FAILED: {type(e).__name__}: {e}")
-                      traceback.print_exc()
-                      results[n] = 0
-                  await asyncio.sleep(5)  # cool down
-
-              print()
-              print("=" * 70)
-              print("  INTERPRETATION")
-              print("=" * 70)
-              s1 = results.get(1, 0)
-              s4 = results.get(4, 0)
-              s16 = results.get(16, 0)
-              print(f"N=1  : {s1:6.2f} MB/s")
-              print(f"N=4  : {s4:6.2f} MB/s   (x{s4/s1 if s1>0 else 0:.2f} vs N=1)")
-              print(f"N=16 : {s16:6.2f} MB/s   (x{s16/s1 if s1>0 else 0:.2f} vs N=1)")
-              print()
-
-              if s1 > 0 and s16 / s1 >= 5:
-                  print("=> Parallel works: N=16 is 5x+ faster than N=1.")
-                  print("   -> RTT overhead was the bottleneck. Fix is more workers.")
-              elif s1 > 0 and s16 / s1 >= 2:
-                  print("=> Parallel helps partially (2x-5x).")
-                  print("   -> Some gain from parallelism; may need more workers.")
-              else:
-                  print("=> Parallel does NOT help (< 2x).")
-                  print("   -> Bottleneck is the path/session, not the parallelism.")
-
-              if dc_id != session_dc:
-                  print(f"\nWARNING: dc_id={dc_id} != session_dc={session_dc}")
-                  print("   -> Relay is in use. Consider connecting directly to dc_id.")
-              else:
-                  print("\nNo relay: dc_id == session_dc.")
+                  print("==========================================")
+                  print("  RESULT")
+                  print("==========================================")
+                  print(f"actual size : {actual} bytes ({actual/1048576:.2f} MB)")
+                  print(f"duration    : {dur:.2f} s")
+                  print(f"speed       : {speed:.2f} MB/s")
+                  print("==========================================")
+                  print()
+                  print("  Compare with:")
+                  print(f"    previous winner (BBR+w6+c256) : 5.51 MB/s")
+                  print(f"    previous N=16                 : 2.15 MB/s")
+                  print(f"    previous N=4                  : 2.14 MB/s")
+                  print()
+                  if speed >= 4.5:
+                      print(f"  >>> REPRODUCED (~{speed:.2f} MB/s). Winner config is real.")
+                  elif speed >= 3.0:
+                      print(f"  >>> PARTIAL ({speed:.2f} MB/s). Some network variance.")
+                  else:
+                      print(f"  >>> NOT REPRODUCED ({speed:.2f} MB/s).")
+                      print(f"  >>> Something changed: BBR, network, or code path.")
+              except Exception as e:
+                  import traceback
+                  print(f"EXCEPTION: {type(e).__name__}: {e}")
+                  traceback.print_exc()
 
               await client.disconnect()
 
