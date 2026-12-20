@@ -12,7 +12,6 @@ env:
   URL: ${{ inputs.url }}
 
 jobs:
-  # ===== 1) اكتشاف الحجم + حساب الأجزاء =====
   plan:
     runs-on: ubuntu-latest
     outputs:
@@ -22,18 +21,21 @@ jobs:
       part_mb: ${{ steps.calc.outputs.part_mb }}
       range_ok: ${{ steps.check.outputs.range_ok }}
     steps:
-      - name: Check headers
+      - name: Check headers (GET Range, not HEAD)
         id: check
         run: |
           echo "=========================================="
           echo "  SERVER CHECK"
           echo "=========================================="
-          HEADERS=$(curl -sI "$URL")
-          echo "$HEADERS" | grep -iE 'accept-ranges|content-length|content-type' || true
+          HEADERS=$(curl -sL -r 0-0 -D - -o /dev/null "$URL" || true)
+          echo "$HEADERS" | grep -iE 'accept-ranges|content-length|content-type|content-range|HTTP/' || true
 
-          SIZE=$(echo "$HEADERS" | awk 'tolower($1)=="content-length:"{print $2+0}')
-          RANGE=$(echo "$HEADERS" | grep -i 'accept-ranges' | grep -i bytes)
+          SIZE=$(echo "$HEADERS" | grep -i 'content-range' | awk -F'/' '{print $2+0}')
+          if [ -z "$SIZE" ] || [ "$SIZE" -eq 0 ]; then
+            SIZE=$(echo "$HEADERS" | awk 'tolower($1)=="content-length:"{print $2+0}')
+          fi
 
+          RANGE=$(echo "$HEADERS" | grep -iE 'accept-ranges.*bytes|content-range')
           if [ -n "$RANGE" ]; then
             echo "range_ok=true" >> $GITHUB_OUTPUT
             echo ">>> Range support: YES"
@@ -61,7 +63,6 @@ jobs:
           else                             PARTS=16
           fi
 
-          # تأكيد حجم الجزء
           PART_MB=$(( SIZE_MB / PARTS ))
           if [ $PART_MB -lt 20 ] && [ $PARTS -gt 1 ]; then
             PARTS=$(( SIZE_MB / 20 ))
@@ -87,7 +88,6 @@ jobs:
           echo "Range OK   : ${RANGE_OK}"
           echo "=========================================="
 
-  # ===== 2) التنزيل المتوازي =====
   download:
     needs: plan
     strategy:
@@ -98,7 +98,7 @@ jobs:
     steps:
       - name: Skip (not needed)
         if: ${{ matrix.part >= fromJSON(needs.plan.outputs.parts) }}
-        run: echo "Skipping part ${{ matrix.part }} (only ${{ needs.plan.outputs.parts }} parts needed)"
+        run: echo "Skipping part ${{ matrix.part }}"
 
       - name: Install aria2
         if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
@@ -152,7 +152,6 @@ jobs:
           name: part-${{ matrix.part }}
           path: part.bin
 
-  # ===== 3) الدمج =====
   merge:
     needs: [plan, download]
     runs-on: ubuntu-latest
@@ -191,5 +190,4 @@ jobs:
           echo "------------------------------------------"
           echo ">>> Check 'download' job logs for each"
           echo ">>> runner's speed (MB/s)."
-          echo ">>> Total throughput = sum of all runners"
           echo "=========================================="
