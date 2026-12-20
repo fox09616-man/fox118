@@ -1,10 +1,10 @@
-name: Smart Download + Speed Test
+name: Compare Parts (4/8/12/16/20)
 
 on:
   workflow_dispatch:
     inputs:
       url:
-        description: 'File URL (must support Range)'
+        description: 'File URL'
         required: true
         type: string
 
@@ -12,182 +12,247 @@ env:
   URL: ${{ inputs.url }}
 
 jobs:
+  # ===== 1) اكتشاف الحجم =====
   plan:
     runs-on: ubuntu-latest
     outputs:
-      size: ${{ steps.calc.outputs.size }}
-      parts: ${{ steps.calc.outputs.parts }}
-      size_mb: ${{ steps.calc.outputs.size_mb }}
-      part_mb: ${{ steps.calc.outputs.part_mb }}
-      range_ok: ${{ steps.check.outputs.range_ok }}
+      size: ${{ steps.check.outputs.size }}
+      size_mb: ${{ steps.check.outputs.size_mb }}
     steps:
-      - name: Check headers (GET Range, not HEAD)
+      - name: Get file size
         id: check
         run: |
-          echo "=========================================="
-          echo "  SERVER CHECK"
-          echo "=========================================="
           HEADERS=$(curl -sL -r 0-0 -D - -o /dev/null "$URL" || true)
-          echo "$HEADERS" | grep -iE 'accept-ranges|content-length|content-type|content-range|HTTP/' || true
-
           SIZE=$(echo "$HEADERS" | grep -i 'content-range' | awk -F'/' '{print $2+0}')
           if [ -z "$SIZE" ] || [ "$SIZE" -eq 0 ]; then
             SIZE=$(echo "$HEADERS" | awk 'tolower($1)=="content-length:"{print $2+0}')
           fi
-
-          RANGE=$(echo "$HEADERS" | grep -iE 'accept-ranges.*bytes|content-range')
-          if [ -n "$RANGE" ]; then
-            echo "range_ok=true" >> $GITHUB_OUTPUT
-            echo ">>> Range support: YES"
-          else
-            echo "range_ok=false" >> $GITHUB_OUTPUT
-            echo ">>> Range support: NO"
-          fi
-
-          echo "size=$SIZE" >> $GITHUB_OUTPUT
-          echo ">>> File size: $(( SIZE / 1048576 )) MB"
-
-      - name: Calculate parts
-        id: calc
-        run: |
-          SIZE=${{ steps.check.outputs.size }}
-          RANGE_OK=${{ steps.check.outputs.range_ok }}
           SIZE_MB=$(( SIZE / 1048576 ))
-
-          if [ "$RANGE_OK" != "true" ] || [ $SIZE_MB -lt 30 ]; then
-            PARTS=1
-          elif [ $SIZE_MB -lt 80   ]; then PARTS=2
-          elif [ $SIZE_MB -lt 200  ]; then PARTS=4
-          elif [ $SIZE_MB -lt 500  ]; then PARTS=8
-          elif [ $SIZE_MB -lt 1024 ]; then PARTS=12
-          else                             PARTS=16
-          fi
-
-          PART_MB=$(( SIZE_MB / PARTS ))
-          if [ $PART_MB -lt 20 ] && [ $PARTS -gt 1 ]; then
-            PARTS=$(( SIZE_MB / 20 ))
-            [ $PARTS -lt 1 ] && PARTS=1
-          fi
-          if [ $PART_MB -gt 80 ] && [ $PARTS -lt 16 ]; then
-            PARTS=$(( SIZE_MB / 80 + 1 ))
-          fi
-          [ $PARTS -gt 16 ] && PARTS=16
-          PART_MB=$(( SIZE_MB / PARTS ))
-
           echo "size=$SIZE" >> $GITHUB_OUTPUT
           echo "size_mb=$SIZE_MB" >> $GITHUB_OUTPUT
-          echo "parts=$PARTS" >> $GITHUB_OUTPUT
-          echo "part_mb=$PART_MB" >> $GITHUB_OUTPUT
+          echo "File size: $SIZE_MB MB"
 
-          echo "=========================================="
-          echo "  PLAN"
-          echo "=========================================="
-          echo "File size  : ${SIZE_MB} MB"
-          echo "Parts      : ${PARTS}"
-          echo "Each part  : ~${PART_MB} MB"
-          echo "Range OK   : ${RANGE_OK}"
-          echo "=========================================="
-
-  download:
+  # ===== 2) تجربة 4 أجزاء =====
+  test-4:
     needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install aria2
+        run: sudo apt-get update && sudo apt-get install -y aria2
+      - name: Download
+        run: |
+          SIZE=${{ needs.plan.outputs.size }}
+          PARTS=4
+          PART_SIZE=$(( SIZE / PARTS ))
+          START=$(( ${{ matrix.part }} * PART_SIZE ))
+          END=$(( START + PART_SIZE - 1 ))
+          [ ${{ matrix.part }} -eq 3 ] && END=$(( SIZE - 1 ))
+          T0=$(date +%s.%N)
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            --header="Range: bytes=$START-$END" \
+            -o part.bin "$URL" || true
+          T1=$(date +%s.%N)
+          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
+          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
+          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
+          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
+      - name: Upload speed
+        uses: actions/upload-artifact@v4
+        with:
+          name: speed-4-${{ matrix.part }}
+          path: speed.txt
+
+  # ===== 3) تجربة 8 أجزاء =====
+  test-8:
+    needs: [plan, test-4]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install aria2
+        run: sudo apt-get update && sudo apt-get install -y aria2
+      - name: Download
+        run: |
+          SIZE=${{ needs.plan.outputs.size }}
+          PARTS=8
+          PART_SIZE=$(( SIZE / PARTS ))
+          START=$(( ${{ matrix.part }} * PART_SIZE ))
+          END=$(( START + PART_SIZE - 1 ))
+          [ ${{ matrix.part }} -eq 7 ] && END=$(( SIZE - 1 ))
+          T0=$(date +%s.%N)
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            --header="Range: bytes=$START-$END" \
+            -o part.bin "$URL" || true
+          T1=$(date +%s.%N)
+          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
+          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
+          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
+          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
+      - name: Upload speed
+        uses: actions/upload-artifact@v4
+        with:
+          name: speed-8-${{ matrix.part }}
+          path: speed.txt
+
+  # ===== 4) تجربة 12 جزء =====
+  test-12:
+    needs: [plan, test-8]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install aria2
+        run: sudo apt-get update && sudo apt-get install -y aria2
+      - name: Download
+        run: |
+          SIZE=${{ needs.plan.outputs.size }}
+          PARTS=12
+          PART_SIZE=$(( SIZE / PARTS ))
+          START=$(( ${{ matrix.part }} * PART_SIZE ))
+          END=$(( START + PART_SIZE - 1 ))
+          [ ${{ matrix.part }} -eq 11 ] && END=$(( SIZE - 1 ))
+          T0=$(date +%s.%N)
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            --header="Range: bytes=$START-$END" \
+            -o part.bin "$URL" || true
+          T1=$(date +%s.%N)
+          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
+          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
+          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
+          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
+      - name: Upload speed
+        uses: actions/upload-artifact@v4
+        with:
+          name: speed-12-${{ matrix.part }}
+          path: speed.txt
+
+  # ===== 5) تجربة 16 جزء =====
+  test-16:
+    needs: [plan, test-12]
     strategy:
       fail-fast: false
       matrix:
         part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-latest
     steps:
-      - name: Skip (not needed)
-        if: ${{ matrix.part >= fromJSON(needs.plan.outputs.parts) }}
-        run: echo "Skipping part ${{ matrix.part }}"
-
       - name: Install aria2
-        if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
         run: sudo apt-get update && sudo apt-get install -y aria2
-
-      - name: Download part ${{ matrix.part }}
-        if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
+      - name: Download
         run: |
           SIZE=${{ needs.plan.outputs.size }}
-          PARTS=${{ needs.plan.outputs.parts }}
+          PARTS=16
           PART_SIZE=$(( SIZE / PARTS ))
           START=$(( ${{ matrix.part }} * PART_SIZE ))
           END=$(( START + PART_SIZE - 1 ))
-          if [ ${{ matrix.part }} -eq $(( PARTS - 1 )) ]; then
-            END=$(( SIZE - 1 ))
-          fi
-
-          echo "=========================================="
-          echo "  RUNNER ${{ matrix.part }}"
-          echo "  bytes: $START-$END"
-          echo "=========================================="
-
+          [ ${{ matrix.part }} -eq 15 ] && END=$(( SIZE - 1 ))
           T0=$(date +%s.%N)
-
-          if [ $PARTS -eq 1 ]; then
-            curl -L -o part.bin "$URL"
-          else
-            aria2c -x16 -s16 -k1M --file-allocation=none \
-              --summary-interval=0 --console-log-level=warn \
-              --header="Range: bytes=$START-$END" \
-              -o part.bin "$URL" || true
-          fi
-
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            --header="Range: bytes=$START-$END" \
+            -o part.bin "$URL" || true
           T1=$(date +%s.%N)
           DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
           ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.0f\", $ACTUAL/$DUR}")
-          SPEED_MB=$(awk "BEGIN{printf \"%.2f\", $SPEED/1048576}")
-
-          echo "------------------------------------------"
-          echo "Runner ${{ matrix.part }} result:"
-          echo "  Size    : $ACTUAL bytes"
-          echo "  Duration: ${DUR}s"
-          echo "  Speed   : ${SPEED_MB} MB/s"
-          echo "------------------------------------------"
-
-      - name: Upload part
-        if: ${{ matrix.part < fromJSON(needs.plan.outputs.parts) }}
+          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
+          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
+      - name: Upload speed
         uses: actions/upload-artifact@v4
         with:
-          name: part-${{ matrix.part }}
-          path: part.bin
+          name: speed-16-${{ matrix.part }}
+          path: speed.txt
 
-  merge:
-    needs: [plan, download]
+  # ===== 6) تجربة 20 جزء =====
+  test-20:
+    needs: [plan, test-16]
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all parts
+      - name: Install aria2
+        run: sudo apt-get update && sudo apt-get install -y aria2
+      - name: Download
+        run: |
+          SIZE=${{ needs.plan.outputs.size }}
+          PARTS=20
+          PART_SIZE=$(( SIZE / PARTS ))
+          START=$(( ${{ matrix.part }} * PART_SIZE ))
+          END=$(( START + PART_SIZE - 1 ))
+          [ ${{ matrix.part }} -eq 19 ] && END=$(( SIZE - 1 ))
+          T0=$(date +%s.%N)
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            --header="Range: bytes=$START-$END" \
+            -o part.bin "$URL" || true
+          T1=$(date +%s.%N)
+          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
+          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
+          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
+          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
+      - name: Upload speed
+        uses: actions/upload-artifact@v4
+        with:
+          name: speed-20-${{ matrix.part }}
+          path: speed.txt
+
+  # ===== 7) التقرير النهائي =====
+  report:
+    needs: [test-4, test-8, test-12, test-16, test-20]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all speeds
         uses: actions/download-artifact@v4
         with:
-          path: parts
+          pattern: speed-*
+          path: speeds
 
-      - name: Merge
-        run: |
-          PARTS=${{ needs.plan.outputs.parts }}
-          T0=$(date +%s.%N)
-          if [ $PARTS -eq 1 ]; then
-            cp parts/part-0/part.bin full.bin
-          else
-            for i in $(seq 0 $((PARTS - 1))); do
-              cat parts/part-$i/part.bin >> full.bin
-            done
-          fi
-          T1=$(date +%s.%N)
-          MERGE_DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          SIZE=$(stat -c%s full.bin)
-          echo "Merged size: $SIZE bytes"
-          echo "Merge time : ${MERGE_DUR}s"
-
-      - name: Final report
+      - name: Final comparison
         run: |
           echo ""
           echo "=========================================="
-          echo "         FINAL SPEED REPORT"
+          echo "     PARTS COMPARISON REPORT"
           echo "=========================================="
-          echo "File size  : ${{ needs.plan.outputs.size_mb }} MB"
-          echo "Parts used : ${{ needs.plan.outputs.parts }}"
-          echo "Each part  : ~${{ needs.plan.outputs.part_mb }} MB"
-          echo "------------------------------------------"
-          echo ">>> Check 'download' job logs for each"
-          echo ">>> runner's speed (MB/s)."
+          echo ""
+
+          for PARTS in 4 8 12 16 20; do
+            TOTAL=0
+            MAX_DUR=0
+            MIN_DUR=999999
+            COUNT=0
+            for f in speeds/speed-$PARTS-*/speed.txt; do
+              [ -f "$f" ] || continue
+              SPEED=$(awk '{print $2}' "$f")
+              DUR=$(awk '{print $3}' "$f")
+              TOTAL=$(awk "BEGIN{printf \"%.2f\", $TOTAL+$SPEED}")
+              MAX_DUR=$(awk "BEGIN{printf \"%.2f\", ($DUR>$MAX_DUR)?$DUR:$MAX_DUR}")
+              MIN_DUR=$(awk "BEGIN{printf \"%.2f\", ($DUR<$MIN_DUR)?$DUR:$MIN_DUR}")
+              COUNT=$((COUNT + 1))
+            done
+            echo "------------------------------------------"
+            echo "PARTS: $PARTS (runners: $COUNT)"
+            echo "  Sum of runner speeds : $TOTAL MB/s"
+            echo "  Min duration         : $MIN_DUR s"
+            echo "  Max duration         : $MAX_DUR s"
+            echo "------------------------------------------"
+          done
+
+          echo ""
+          echo "=========================================="
+          echo "INTERPRETATION"
+          echo "=========================================="
+          echo "- Highest 'Sum of runner speeds' = best"
+          echo "- If 4 is best -> Worker has total cap"
+          echo "- If 16/20 is best -> more runners help"
           echo "=========================================="
