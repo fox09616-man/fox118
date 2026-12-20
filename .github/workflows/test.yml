@@ -1,4 +1,4 @@
-name: TG Diagnose (DC + RTT + Parallel)
+name: TG Diagnose Fixed (N=1/4/16 + BBR)
 
 on:
   workflow_dispatch:
@@ -22,102 +22,158 @@ jobs:
           python-version: '3.11'
       - run: pip install --upgrade pip && pip install telethon cryptg
 
+      - name: Enable BBR
+        run: |
+          echo "=== TCP BEFORE ==="
+          sysctl net.ipv4.tcp_congestion_control 2>/dev/null || true
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+          sudo sysctl -w net.core.rmem_max=33554432
+          sudo sysctl -w net.core.wmem_max=33554432
+          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
+          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
+          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
+          echo "=== TCP AFTER ==="
+          sysctl net.ipv4.tcp_congestion_control
+
       - name: Runner location
         run: |
           echo "=== RUNNER LOCATION ==="
           curl -s https://ipinfo.io/json | head -20 || true
-          echo ""
 
-      - name: Cloudflare baseline
-        run: |
-          echo "=== CLOUDFLARE BASELINE (100MB) ==="
-          curl -s -o /dev/null -w "speed: %{speed_download} B/s\n" \
-            "https://speed.cloudflare.com/__down?bytes=100000000" || true
-
-      - name: DC RTT + Download test
+      - name: Run test
         run: |
           python - <<'EOF'
-          import asyncio, os, re, time, socket
+          import asyncio, os, re, time
           from telethon import TelegramClient
           from telethon.sessions import StringSession
 
-          DCS = {1:"149.154.175.53", 2:"149.154.167.51", 3:"149.154.175.100",
-                 4:"149.154.167.91", 5:"91.108.56.130"}
-
-          print("=== RTT TO TELEGRAM DCs ===")
-          for dc, ip in DCS.items():
-              ts = []
-              for _ in range(5):
-                  s = socket.socket()
-                  t = time.time()
-                  try:
-                      s.settimeout(3)
-                      s.connect((ip, 443))
-                      ts.append((time.time() - t) * 1000)
-                  except Exception:
-                      pass
-                  finally:
-                      s.close()
-              if ts:
-                  print(f"DC{dc} {ip:15} min={min(ts):6.1f} ms  avg={sum(ts)/len(ts):6.1f} ms")
-
           URL = os.environ["TG_URL"].strip()
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
+          if not m:
+              print("ERROR: bad URL")
+              raise SystemExit(1)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
 
+          CHUNK = 256 * 1024  # 256 KB per request (must be <= 1MB and divisible by 4KB)
+
+          async def download_n(client, doc, n, chunk_size=CHUNK):
+              """
+              Download the whole file using n parallel workers.
+              Each worker fetches chunk_size bytes, then jumps stride = chunk_size * n.
+              """
+              size = doc.size
+              dc_id = doc.dc_id
+              stride = chunk_size * n
+
+              async def worker(i):
+                  offset = i * chunk_size
+                  total = 0
+                  while offset < size:
+                      limit = min(chunk_size, size - offset)
+                      # limit must be <= 1MB and divisible by 4KB
+                      limit = (limit // 4096) * 4096
+                      if limit == 0:
+                          break
+                      async for ch in client.iter_download(
+                          doc,
+                          offset=offset,
+                          limit=limit,
+                          request_size=chunk_size,
+                          stride=stride,
+                          dc_id=dc_id,
+                      ):
+                          total += len(ch)
+                          break  # iter_download yields one chunk per request here
+                      offset += stride
+                  return total
+
+              t0 = time.time()
+              totals = await asyncio.gather(*[worker(i) for i in range(n)])
+              dt = time.time() - t0
+              total = sum(totals)
+              return total, dt
+
           async def main():
+              print("=" * 70)
+              print("  TG DIAGNOSE — N=1 / N=4 / N=16  (BBR enabled)")
+              print("=" * 70)
+
               client = TelegramClient(
                   StringSession(os.environ["TG_SESSION"].strip()),
                   int(os.environ["TG_API_ID"]),
                   os.environ["TG_API_HASH"],
               )
               await client.connect()
+              if not await client.is_user_authorized():
+                  print("ERROR: session not authorized")
+                  return
+
+              me = await client.get_me()
+              print(f"Logged in as {me.first_name} (id={me.id})")
+
               msg = await client.get_messages(chat, ids=msg_id)
+              if not msg or not msg.document:
+                  print("ERROR: no document in message")
+                  return
+
               doc = msg.document
               size = doc.size
               dc_id = doc.dc_id
               session_dc = client.session.dc_id
-              print(f"\n=== FILE INFO ===")
-              print(f"dc_id        = {dc_id}")
-              print(f"session_dc   = {session_dc}")
-              print(f"size         = {size} bytes ({size/1048576:.1f} MB)")
-              print(f"relay?       = {'YES' if dc_id != session_dc else 'NO'}")
 
-              async def download_n(n):
-                  stride = max(4096, (size // n) // 4096 * 4096)
-                  async def part(i):
-                      off = i * stride
-                      end = size if i == n - 1 else min((i + 1) * stride, size)
-                      got = 0
-                      async for ch in client.iter_download(doc, offset=off, limit=end - off, dc_id=dc_id):
-                          got += len(ch)
-                      return got
-                  t = time.time()
-                  total = sum(await asyncio.gather(*[part(i) for i in range(n)]))
-                  dt = time.time() - t
-                  speed = total / dt / 1048576
-                  print(f"N={n:2d}  {total/1048576:7.1f} MB in {dt:5.1f}s  ->  {speed:5.2f} MB/s")
-                  return speed
+              print()
+              print("=== FILE INFO ===")
+              print(f"dc_id       = {dc_id}")
+              print(f"session_dc  = {session_dc}")
+              print(f"relay?      = {'YES' if dc_id != session_dc else 'NO'}")
+              print(f"size        = {size} bytes ({size/1048576:.2f} MB)")
+              print(f"chunk_size  = {CHUNK} bytes ({CHUNK//1024} KB)")
 
-              print(f"\n=== PARALLEL TEST (same file, dc_id={dc_id}) ===")
-              s1 = await download_n(1)
-              s2 = await download_n(4)
-              s3 = await download_n(16)
+              results = {}
+              for n in (1, 4, 16):
+                  print()
+                  print(f"--- N={n} ---")
+                  t0 = time.time()
+                  try:
+                      total, dt = await download_n(client, doc, n)
+                      speed = total / dt / 1048576 if dt > 0 else 0
+                      print(f"  total={total} bytes in {dt:.2f}s -> {speed:.2f} MB/s")
+                      results[n] = speed
+                  except Exception as e:
+                      import traceback
+                      print(f"  FAILED: {type(e).__name__}: {e}")
+                      traceback.print_exc()
+                      results[n] = 0
+                  await asyncio.sleep(5)  # cool down
 
-              print(f"\n=== INTERPRETATION ===")
-              if dc_id == session_dc:
-                  print("session_dc == dc_id -> NO relay (direct)")
+              print()
+              print("=" * 70)
+              print("  INTERPRETATION")
+              print("=" * 70)
+              s1 = results.get(1, 0)
+              s4 = results.get(4, 0)
+              s16 = results.get(16, 0)
+              print(f"N=1  : {s1:6.2f} MB/s")
+              print(f"N=4  : {s4:6.2f} MB/s   (x{s4/s1 if s1>0 else 0:.2f} vs N=1)")
+              print(f"N=16 : {s16:6.2f} MB/s   (x{s16/s1 if s1>0 else 0:.2f} vs N=1)")
+              print()
+
+              if s1 > 0 and s16 / s1 >= 5:
+                  print("=> Parallel works: N=16 is 5x+ faster than N=1.")
+                  print("   -> RTT overhead was the bottleneck. Fix is more workers.")
+              elif s1 > 0 and s16 / s1 >= 2:
+                  print("=> Parallel helps partially (2x-5x).")
+                  print("   -> Some gain from parallelism; may need more workers.")
               else:
-                  print(f"session_dc={session_dc} != dc_id={dc_id} -> RELAY (2 hops)")
+                  print("=> Parallel does NOT help (< 2x).")
+                  print("   -> Bottleneck is the path/session, not the parallelism.")
 
-              ratio = s3 / s1 if s1 > 0 else 0
-              if ratio >= 3:
-                  print(f"N=1 -> N=16 ratio = {ratio:.1f}x -> parallel works, serial was the issue")
-              elif ratio >= 1.5:
-                  print(f"N=1 -> N=16 ratio = {ratio:.1f}x -> partial gain")
+              if dc_id != session_dc:
+                  print(f"\nWARNING: dc_id={dc_id} != session_dc={session_dc}")
+                  print("   -> Relay is in use. Consider connecting directly to dc_id.")
               else:
-                  print(f"N=1 -> N=16 ratio = {ratio:.1f}x -> NO gain, bottleneck is elsewhere")
+                  print("\nNo relay: dc_id == session_dc.")
 
               await client.disconnect()
 
