@@ -226,7 +226,7 @@ jobs:
               if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print(f'[progress] report failed: {type(e).__name__}',flush=True)
+              except Exception as e: print(f'[progress] report failed: {getattr(e,"code",type(e).__name__)}',flush=True)
           def update(text, force=False):
               global last_edit
               now=time.monotonic()
@@ -563,7 +563,7 @@ jobs:
               if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print('[progress] report failed: '+type(e).__name__,flush=True)
+              except Exception as e: print('[progress] report failed: '+getattr(e,"code",type(e).__name__),flush=True)
           for line in proc.stdout:
               if line.startswith('out_time_ms='):
                   try: seconds=int(line.split('=',1)[1])/1e6
@@ -641,7 +641,7 @@ jobs:
               if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as exc: print('[progress] report failed: '+type(exc).__name__,flush=True)
+              except Exception as exc: print('[progress] report failed: '+getattr(exc,"code",type(exc).__name__),flush=True)
           if not root.is_dir():
               sys.exit("لم يتم إنشاء مجلد الاستخراج")
           files = sorted(p for p in root.rglob("*") if p.is_file())
@@ -1034,7 +1034,7 @@ jobs:
               body={'job_id':JOB_ID,'kind':'encode','percent':max(0,min(100,int(pct))),'chunk':str(chunk)}
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print('[progress] report failed: '+type(e).__name__,flush=True)
+              except Exception as e: print('[progress] report failed: '+getattr(e,"code",type(e).__name__),flush=True)
           p=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0
           for line in p.stdout:
               if line.startswith('out_time_ms='):
@@ -1278,7 +1278,7 @@ jobs:
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print('[progress] report failed: '+type(e).__name__,flush=True)
+              except Exception as e: print('[progress] report failed: '+getattr(e,"code",type(e).__name__),flush=True)
           async def main():
               channel=os.environ.get('TG_CHANNEL_ID','').strip()
               if not channel: print('TG_CHANNEL_ID غير مضبوط في الأسرار',file=sys.stderr); return 1
