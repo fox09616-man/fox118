@@ -1,10 +1,9 @@
-name: Telegram Compare Round 2
+name: TG Sequential Test
 
 on:
   workflow_dispatch:
     inputs:
       url:
-        description: 'Telegram message URL'
         required: true
         type: string
 
@@ -16,53 +15,34 @@ env:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { workers: 6,  chunk_kb: 256,  label: "w6-c256"  }   # baseline
-          - { workers: 6,  chunk_kb: 512,  label: "w6-c512"  }
-          - { workers: 6,  chunk_kb: 1024, label: "w6-c1024" }
-          - { workers: 8,  chunk_kb: 256,  label: "w8-c256"  }
-          - { workers: 8,  chunk_kb: 512,  label: "w8-c512"  }
-          - { workers: 10, chunk_kb: 256,  label: "w10-c256" }
-          - { workers: 10, chunk_kb: 512,  label: "w10-c512" }
-          - { workers: 12, chunk_kb: 256,  label: "w12-c256" }
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: pip install --upgrade pip && pip install telethon cryptg
 
-      - name: Install deps
-        run: |
-          pip install --upgrade pip
-          pip install telethon cryptg
-
-      - name: Download
-        env:
-          WORKERS: ${{ matrix.workers }}
-          CHUNK_KB: ${{ matrix.chunk_kb }}
-          LABEL: ${{ matrix.label }}
+      - name: Run sequential tests
         run: |
           python - <<'EOF'
-          import asyncio, os, re, sys, time, traceback
+          import asyncio, os, re, time, traceback
           from telethon import TelegramClient
           from telethon.sessions import StringSession
 
           URL = os.environ["TG_URL"].strip()
-          WORKERS = int(os.environ["WORKERS"])
-          CHUNK = int(os.environ["CHUNK_KB"]) * 1024
-          LABEL = os.environ["LABEL"]
-
-          def write_result(speed, dur, size, status):
-              with open("speed.txt", "w") as f:
-                  f.write(f"{LABEL} {WORKERS} {os.environ['CHUNK_KB']} {speed:.2f} {dur:.2f} {size} {status}\n")
-
           m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
           chat_part, msg_id = m.group(1), int(m.group(2))
           chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
-          print(f"chat={chat} msg_id={msg_id} workers={WORKERS} chunk={CHUNK}")
+
+          # الإعدادات اللي هنختبرها (واحد ورا التاني)
+          CONFIGS = [
+              (6, 256),   # baseline
+              (6, 512),
+              (8, 256),
+              (8, 512),
+              (10, 256),
+              (4, 512),
+          ]
 
           async def download_parallel(client, document, out_path, num_workers, chunk_size):
               size = document.size
@@ -70,89 +50,65 @@ jobs:
                   f.truncate(size)
               fd = os.open(out_path, os.O_WRONLY)
               stride = chunk_size * num_workers
-
               async def worker(start_offset):
                   offset = start_offset
                   while offset < size:
                       async for chunk in client.iter_download(
-                          document,
-                          offset=offset,
-                          limit=chunk_size,
-                          request_size=chunk_size,
-                          stride=stride,
+                          document, offset=offset, limit=chunk_size,
+                          request_size=chunk_size, stride=stride,
                       ):
                           os.pwrite(fd, chunk, offset)
                           offset += stride
-
               tasks = [worker(i * chunk_size) for i in range(num_workers)]
               await asyncio.gather(*tasks)
               os.close(fd)
 
           async def main():
-              client = None
-              try:
-                  client = TelegramClient(
-                      StringSession(os.environ["TG_SESSION"].strip()),
-                      int(os.environ["TG_API_ID"]),
-                      os.environ["TG_API_HASH"],
-                  )
-                  await client.connect()
-                  msg = await client.get_messages(chat, ids=msg_id)
-                  if not msg or not msg.document:
-                      print("ERROR: no document")
-                      write_result(0, 0, 0, "no-document")
-                      return
+              client = TelegramClient(
+                  StringSession(os.environ["TG_SESSION"].strip()),
+                  int(os.environ["TG_API_ID"]),
+                  os.environ["TG_API_HASH"],
+              )
+              await client.connect()
+              msg = await client.get_messages(chat, ids=msg_id)
+              doc = msg.document
+              print(f"File: {doc.size} bytes")
 
-                  out = f"downloads/{LABEL}.mp4"
+              results = []
+              for workers, chunk_kb in CONFIGS:
+                  label = f"w{workers}-c{chunk_kb}"
+                  out = f"downloads/{label}.mp4"
                   os.makedirs("downloads", exist_ok=True)
+                  print(f"\n>>> Testing {label}...")
                   t0 = time.time()
-                  await download_parallel(client, msg.document, out, WORKERS, CHUNK)
-                  dur = time.time() - t0
-                  actual = os.path.getsize(out)
-                  speed = actual / dur / 1048576
+                  try:
+                      await download_parallel(client, doc, out, workers, chunk_kb * 1024)
+                      dur = time.time() - t0
+                      actual = os.path.getsize(out)
+                      speed = actual / dur / 1048576
+                      print(f"    {speed:.2f} MB/s ({dur:.2f}s)")
+                      results.append((label, speed, dur, "ok"))
+                  except Exception as e:
+                      print(f"    FAILED: {type(e).__name__}: {e}")
+                      results.append((label, 0, 0, f"err-{type(e).__name__}"))
+                  # حذف الملف بعد كل تجربة عشان ما نستهلكش مساحة
+                  try:
+                      os.remove(out)
+                  except:
+                      pass
+                  # انتظار بين التجارب عشان نتجنب throttle
+                  await asyncio.sleep(5)
 
-                  print(f"{LABEL}: {speed:.2f} MB/s ({dur:.2f}s)")
-                  write_result(speed, dur, actual, "ok")
+              print("\n" + "="*60)
+              print("  SEQUENTIAL TEST RESULTS")
+              print("="*60)
+              print(f"{'LABEL':<10} {'SPEED_MB/S':<12} {'DURATION':<10} {'STATUS':<20}")
+              print("-"*60)
+              for label, speed, dur, status in results:
+                  print(f"{label:<10} {speed:<12.2f} {dur:<10.2f} {status:<20}")
+              print("="*60)
 
-              except Exception as e:
-                  print(f"EXCEPTION: {type(e).__name__}: {e}")
-                  traceback.print_exc()
-                  write_result(0, 0, 0, f"err-{type(e).__name__}")
-              finally:
-                  if client:
-                      try:
-                          await client.disconnect()
-                      except:
-                          pass
+              await client.disconnect()
 
           asyncio.run(main())
           EOF
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: speed-${{ matrix.label }}
-          path: speed.txt
-
-  report:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: speed-*
-          path: speeds
-
-      - name: Report
-        run: |
-          echo "=========================================="
-          echo "  TELEGRAM ROUND 2: 512KB / 1024KB / 10+ workers"
-          echo "=========================================="
-          printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "LABEL" "WORKERS" "CHUNK_KB" "SPEED_MB/S" "DURATION" "SIZE" "STATUS"
-          echo "----------------------------------------------------------------------"
-          for f in speeds/speed-*/speed.txt; do
-            [ -f "$f" ] || continue
-            read L W C S D A ST < "$f"
-            printf "%-10s %-8s %-8s %-12s %-10s %-12s %-12s\n" "$L" "$W" "$C" "$S" "$D" "$A" "$ST"
-          done
-          echo "=========================================="
