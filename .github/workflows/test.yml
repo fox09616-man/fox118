@@ -1,258 +1,131 @@
-name: Compare Parts (4/8/12/16/20)
+name: Telegram Compare (6 configs)
 
 on:
   workflow_dispatch:
     inputs:
       url:
-        description: 'File URL'
+        description: 'Telegram message URL'
         required: true
         type: string
 
 env:
-  URL: ${{ inputs.url }}
+  TG_API_ID: ${{ secrets.TG_API_ID }}
+  TG_API_HASH: ${{ secrets.TG_API_HASH }}
+  TG_SESSION: ${{ secrets.TG_SESSION }}
+  TG_URL: ${{ inputs.url }}
 
 jobs:
-  # ===== 1) اكتشاف الحجم =====
-  plan:
-    runs-on: ubuntu-latest
-    outputs:
-      size: ${{ steps.check.outputs.size }}
-      size_mb: ${{ steps.check.outputs.size_mb }}
-    steps:
-      - name: Get file size
-        id: check
-        run: |
-          HEADERS=$(curl -sL -r 0-0 -D - -o /dev/null "$URL" || true)
-          SIZE=$(echo "$HEADERS" | grep -i 'content-range' | awk -F'/' '{print $2+0}')
-          if [ -z "$SIZE" ] || [ "$SIZE" -eq 0 ]; then
-            SIZE=$(echo "$HEADERS" | awk 'tolower($1)=="content-length:"{print $2+0}')
-          fi
-          SIZE_MB=$(( SIZE / 1048576 ))
-          echo "size=$SIZE" >> $GITHUB_OUTPUT
-          echo "size_mb=$SIZE_MB" >> $GITHUB_OUTPUT
-          echo "File size: $SIZE_MB MB"
-
-  # ===== 2) تجربة 4 أجزاء =====
-  test-4:
-    needs: plan
+  test:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3]
+        include:
+          - { parallel: 2, chunk_kb: 128, label: "p2-c128" }
+          - { parallel: 4, chunk_kb: 128, label: "p4-c128" }
+          - { parallel: 6, chunk_kb: 128, label: "p6-c128" }
+          - { parallel: 8, chunk_kb: 128, label: "p8-c128" }
+          - { parallel: 6, chunk_kb: 64,  label: "p6-c64"  }
+          - { parallel: 6, chunk_kb: 256, label: "p6-c256" }
     runs-on: ubuntu-latest
     steps:
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-      - name: Download
-        run: |
-          SIZE=${{ needs.plan.outputs.size }}
-          PARTS=4
-          PART_SIZE=$(( SIZE / PARTS ))
-          START=$(( ${{ matrix.part }} * PART_SIZE ))
-          END=$(( START + PART_SIZE - 1 ))
-          [ ${{ matrix.part }} -eq 3 ] && END=$(( SIZE - 1 ))
-          T0=$(date +%s.%N)
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=$START-$END" \
-            -o part.bin "$URL" || true
-          T1=$(date +%s.%N)
-          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
-          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
-      - name: Upload speed
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-python@v5
         with:
-          name: speed-4-${{ matrix.part }}
+          python-version: '3.11'
+
+      - name: Install deps
+        run: pip install --upgrade pip && pip install telethon cryptg
+
+      - name: Download
+        env:
+          PARALLEL: ${{ matrix.parallel }}
+          CHUNK_KB: ${{ matrix.chunk_kb }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          python - <<'EOF'
+          import asyncio, os, re, sys, time
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+
+          URL = os.environ["TG_URL"].strip()
+          PARALLEL = int(os.environ["PARALLEL"])
+          CHUNK = int(os.environ["CHUNK_KB"]) * 1024
+          LABEL = os.environ["LABEL"]
+
+          m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
+          if not m:
+              print("ERROR: cannot parse URL")
+              sys.exit(1)
+          chat_part, msg_id = m.group(1), int(m.group(2))
+          chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
+
+          async def main():
+              client = TelegramClient(
+                  StringSession(os.environ["TG_SESSION"].strip()),
+                  int(os.environ["TG_API_ID"]),
+                  os.environ["TG_API_HASH"],
+              )
+              await client.connect()
+              if not await client.is_user_authorized():
+                  print("ERROR: session not authorized")
+                  sys.exit(1)
+
+              msg = await client.get_messages(chat, ids=msg_id)
+              if not msg or not msg.media:
+                  print("ERROR: no media")
+                  sys.exit(1)
+
+              out = f"downloads/{LABEL}.bin"
+              os.makedirs("downloads", exist_ok=True)
+
+              t0 = time.time()
+              try:
+                  await client.download_file(
+                      msg.media.document,
+                      file=out,
+                      chunk_size=CHUNK,
+                      parallel_limit=PARALLEL,
+                  )
+                  dur = time.time() - t0
+                  actual = os.path.getsize(out)
+                  speed = actual / dur / 1048576
+                  print(f"OK {LABEL}: {speed:.2f} MB/s ({actual} bytes in {dur:.2f}s)")
+                  with open("speed.txt", "w") as f:
+                      f.write(f"{LABEL} {PARALLEL} {os.environ['CHUNK_KB']} {speed:.2f} {dur:.2f} {actual}\n")
+              except Exception as e:
+                  print(f"FAIL {LABEL}: {e}")
+                  with open("speed.txt", "w") as f:
+                      f.write(f"{LABEL} {PARALLEL} {os.environ['CHUNK_KB']} 0.00 0.00 0\n")
+              await client.disconnect()
+
+          asyncio.run(main())
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: speed-${{ matrix.label }}
           path: speed.txt
 
-  # ===== 3) تجربة 8 أجزاء =====
-  test-8:
-    needs: [plan, test-4]
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-      - name: Download
-        run: |
-          SIZE=${{ needs.plan.outputs.size }}
-          PARTS=8
-          PART_SIZE=$(( SIZE / PARTS ))
-          START=$(( ${{ matrix.part }} * PART_SIZE ))
-          END=$(( START + PART_SIZE - 1 ))
-          [ ${{ matrix.part }} -eq 7 ] && END=$(( SIZE - 1 ))
-          T0=$(date +%s.%N)
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=$START-$END" \
-            -o part.bin "$URL" || true
-          T1=$(date +%s.%N)
-          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
-          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
-      - name: Upload speed
-        uses: actions/upload-artifact@v4
-        with:
-          name: speed-8-${{ matrix.part }}
-          path: speed.txt
-
-  # ===== 4) تجربة 12 جزء =====
-  test-12:
-    needs: [plan, test-8]
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-      - name: Download
-        run: |
-          SIZE=${{ needs.plan.outputs.size }}
-          PARTS=12
-          PART_SIZE=$(( SIZE / PARTS ))
-          START=$(( ${{ matrix.part }} * PART_SIZE ))
-          END=$(( START + PART_SIZE - 1 ))
-          [ ${{ matrix.part }} -eq 11 ] && END=$(( SIZE - 1 ))
-          T0=$(date +%s.%N)
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=$START-$END" \
-            -o part.bin "$URL" || true
-          T1=$(date +%s.%N)
-          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
-          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
-      - name: Upload speed
-        uses: actions/upload-artifact@v4
-        with:
-          name: speed-12-${{ matrix.part }}
-          path: speed.txt
-
-  # ===== 5) تجربة 16 جزء =====
-  test-16:
-    needs: [plan, test-12]
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-      - name: Download
-        run: |
-          SIZE=${{ needs.plan.outputs.size }}
-          PARTS=16
-          PART_SIZE=$(( SIZE / PARTS ))
-          START=$(( ${{ matrix.part }} * PART_SIZE ))
-          END=$(( START + PART_SIZE - 1 ))
-          [ ${{ matrix.part }} -eq 15 ] && END=$(( SIZE - 1 ))
-          T0=$(date +%s.%N)
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=$START-$END" \
-            -o part.bin "$URL" || true
-          T1=$(date +%s.%N)
-          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
-          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
-      - name: Upload speed
-        uses: actions/upload-artifact@v4
-        with:
-          name: speed-16-${{ matrix.part }}
-          path: speed.txt
-
-  # ===== 6) تجربة 20 جزء =====
-  test-20:
-    needs: [plan, test-16]
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-      - name: Download
-        run: |
-          SIZE=${{ needs.plan.outputs.size }}
-          PARTS=20
-          PART_SIZE=$(( SIZE / PARTS ))
-          START=$(( ${{ matrix.part }} * PART_SIZE ))
-          END=$(( START + PART_SIZE - 1 ))
-          [ ${{ matrix.part }} -eq 19 ] && END=$(( SIZE - 1 ))
-          T0=$(date +%s.%N)
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            --header="Range: bytes=$START-$END" \
-            -o part.bin "$URL" || true
-          T1=$(date +%s.%N)
-          DUR=$(awk "BEGIN{printf \"%.2f\", $T1-$T0}")
-          ACTUAL=$(stat -c%s part.bin 2>/dev/null || echo 0)
-          SPEED=$(awk "BEGIN{printf \"%.2f\", $ACTUAL/$DUR/1048576}")
-          echo "${{ matrix.part }} $SPEED $DUR" > speed.txt
-      - name: Upload speed
-        uses: actions/upload-artifact@v4
-        with:
-          name: speed-20-${{ matrix.part }}
-          path: speed.txt
-
-  # ===== 7) التقرير النهائي =====
   report:
-    needs: [test-4, test-8, test-12, test-16, test-20]
+    needs: test
     runs-on: ubuntu-latest
     steps:
-      - name: Download all speeds
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           pattern: speed-*
           path: speeds
 
-      - name: Final comparison
+      - name: Report
         run: |
-          echo ""
           echo "=========================================="
-          echo "     PARTS COMPARISON REPORT"
+          echo "  TELEGRAM PARALLEL COMPARISON"
           echo "=========================================="
-          echo ""
-
-          for PARTS in 4 8 12 16 20; do
-            TOTAL=0
-            MAX_DUR=0
-            MIN_DUR=999999
-            COUNT=0
-            for f in speeds/speed-$PARTS-*/speed.txt; do
-              [ -f "$f" ] || continue
-              SPEED=$(awk '{print $2}' "$f")
-              DUR=$(awk '{print $3}' "$f")
-              TOTAL=$(awk "BEGIN{printf \"%.2f\", $TOTAL+$SPEED}")
-              MAX_DUR=$(awk "BEGIN{printf \"%.2f\", ($DUR>$MAX_DUR)?$DUR:$MAX_DUR}")
-              MIN_DUR=$(awk "BEGIN{printf \"%.2f\", ($DUR<$MIN_DUR)?$DUR:$MIN_DUR}")
-              COUNT=$((COUNT + 1))
-            done
-            echo "------------------------------------------"
-            echo "PARTS: $PARTS (runners: $COUNT)"
-            echo "  Sum of runner speeds : $TOTAL MB/s"
-            echo "  Min duration         : $MIN_DUR s"
-            echo "  Max duration         : $MAX_DUR s"
-            echo "------------------------------------------"
+          printf "%-10s %-8s %-8s %-12s %-10s\n" "LABEL" "PARALLEL" "CHUNK_KB" "SPEED_MB/S" "DURATION"
+          echo "------------------------------------------"
+          for f in speeds/speed-*/speed.txt; do
+            [ -f "$f" ] || continue
+            read L P C S D A < "$f"
+            printf "%-10s %-8s %-8s %-12s %-10s\n" "$L" "$P" "$C" "$S" "$D"
           done
-
-          echo ""
           echo "=========================================="
-          echo "INTERPRETATION"
-          echo "=========================================="
-          echo "- Highest 'Sum of runner speeds' = best"
-          echo "- If 4 is best -> Worker has total cap"
-          echo "- If 16/20 is best -> more runners help"
+          echo "Best: highest SPEED_MB/S"
           echo "=========================================="
