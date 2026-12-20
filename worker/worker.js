@@ -1,14 +1,13 @@
 // ============================================================================
 // بوت تيليجرام لضغط الفيديو (Cloudflare Worker) ← يشغّل GitHub Actions
 //
-// المتغيرات المطلوبة (Secrets):  BOT_TOKEN, GITHUB_TOKEN, BOT_PASSWORD
-// ربط KV مطلوب:                   SESSIONS
-// اختيارية:
-//   WEBHOOK_SECRET   إن وُجد يُرفض أي طلب لا يحمل نفس القيمة في الترويسة
-//                    X-Telegram-Bot-Api-Secret-Token (استعمل secret_token في setWebhook)
-//   GITHUB_REPO      "owner/repo"   (الافتراضي: fox09616-man/fox118)
-//   GITHUB_WORKFLOW  اسم ملف الـ workflow (الافتراضي: compress.yml)
-//   GITHUB_REF       الفرع (الافتراضي: main)
+// Secrets:   BOT_TOKEN, GITHUB_TOKEN, BOT_PASSWORD
+// KV:        SESSIONS
+// اختيارية:  WEBHOOK_SECRET, GITHUB_REPO, GITHUB_WORKFLOW, GITHUB_REF
+//
+// هذا الـ Worker هو الكاتب الوحيد لرسالة التقدم:
+//   - GitHub Actions يرسل النِّسب إلى /progress
+//   - الـ Worker يجمعها في KV ويعدّل الرسالة (بحد أدنى 5 ثوانٍ بين التعديلات)
 // ============================================================================
 
 const DEFAULT_REPO = "fox09616-man/fox118";
@@ -19,14 +18,23 @@ const RESOLUTIONS = ["240", "360", "480", "720", "1080"];
 const MAX_AUTH_FAILURES = 5;
 const AUTH_LOCK_SECONDS = 900;
 const SESSION_TTL_SECONDS = 3600;
+const JOB_TTL_SECONDS = 172800;
+const EDIT_INTERVAL_MS = 5000;
+const BAR_LENGTH = 20;
 const MAX_NAME_LENGTH = 120;
 
-// امتدادات الوسائط (فيديو + صوت) والأرشيف.
 const MEDIA_EXT_RE =
   /\.(tar\.gz|tar\.bz2|tar\.xz|mp4|mkv|avi|mov|wmv|flv|webm|m4v|ts|m2ts|mts|vob|3gp|3g2|ogv|mpeg|mpg|m3u8|mp3|m4a|aac|opus|ogg|oga|wav|flac|wma|amr|ac3|dts|mka|aiff|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso)$/i;
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+
+    // تقدم قادم من GitHub Actions
+    if (request.method === "POST" && url.pathname === "/progress") {
+      return handleProgress(request, env);
+    }
+
     if (request.method !== "POST") {
       return new Response("OK", { status: 200 });
     }
@@ -44,6 +52,7 @@ export default {
       repo: env.GITHUB_REPO || DEFAULT_REPO,
       workflow: env.GITHUB_WORKFLOW || DEFAULT_WORKFLOW,
       ref: env.GITHUB_REF || DEFAULT_REF,
+      origin: url.origin,
     };
 
     let errorChatId = null;
@@ -77,7 +86,6 @@ export default {
 // المعالجات الرئيسية
 // ---------------------------------------------------------------------------
 
-// يقبل أي ملف: فيديو، صوت، رسالة صوتية، فيديو دائري، GIF، أرشيف، أو أي مستند.
 function isVideoMessage(message) {
   return Boolean(
     message.video ||
@@ -101,8 +109,7 @@ function isSetupBusy(session) {
       session.awaiting_res ||
       session.awaiting_filename ||
       session.awaiting_series_title ||
-      session.awaiting_episode_start ||
-      session.pending_confirmation,
+      session.awaiting_episode_start,
   );
 }
 
@@ -130,24 +137,14 @@ async function handleVideo(env, cfg, message) {
   const preset = await getPreset(env, chatId);
 
   if (preset && preset.active) {
-    await runAutomatic(
-      env,
-      cfg,
-      chatId,
-      preset,
-      { message_id: message.message_id, url: "" },
-      defaultName,
-      "📤 جارٍ إرسال المهمة تلقائياً",
-    );
+    await runAutomatic(env, cfg, chatId, preset, { message_id: message.message_id, url: "" }, defaultName);
     return;
   }
 
-  // جلسة جديدة نظيفة — لا شيء مضبوط مسبقاً
   await setSession(env, chatId, {
     message_id: message.message_id,
     url: "",
     default_name: defaultName,
-    pending_confirmation: false,
   });
   await sendCodecKeyboard(cfg.botToken, chatId);
 }
@@ -174,35 +171,14 @@ async function handleText(env, cfg, message) {
     const linkInfo = extractLinkInfo(text);
 
     if (preset && preset.active) {
-      await runAutomatic(
-        env,
-        cfg,
-        chatId,
-        preset,
-        { message_id: "", url: text },
-        linkInfo.name || "video",
-        "📤 جارٍ معالجة الرابط تلقائياً",
-      );
+      await runAutomatic(env, cfg, chatId, preset, { message_id: "", url: text }, linkInfo.name || "video");
     } else {
       await setSession(env, chatId, {
         message_id: "",
         url: text,
         default_name: linkInfo.name,
-        pending_confirmation: false,
       });
       await sendCodecKeyboard(cfg.botToken, chatId);
-    }
-    return;
-  }
-
-  if (session.pending_confirmation) {
-    if (text === "/confirm" || text === "✅ تأكيد") {
-      await confirmAndSend(env, cfg, chatId, session, null);
-    } else if (text === "/cancel" || text === "🚫 إلغاء") {
-      await deleteSession(env, chatId);
-      await sendMessage(cfg.botToken, chatId, "🚫 تم إلغاء العملية.");
-    } else {
-      await sendMessage(cfg.botToken, chatId, "⚠️ الرجاء اختيار تأكيد أو إلغاء العملية:");
     }
     return;
   }
@@ -212,8 +188,13 @@ async function handleText(env, cfg, message) {
     return;
   }
 
+  if (text === "/cancel_job") {
+    await cancelLastJob(env, cfg, chatId);
+    return;
+  }
+
   if (text === "/setup" || text === "/settings") {
-    await setSession(env, chatId, { configuring_preset: true, pending_confirmation: false });
+    await setSession(env, chatId, { configuring_preset: true });
     await sendCodecKeyboard(cfg.botToken, chatId);
     return;
   }
@@ -292,7 +273,7 @@ async function handleText(env, cfg, message) {
     session.awaiting_preset = false;
     await sendMessage(cfg.botToken, chatId, `✅ تم تسجيل AV1 preset: ${text}`);
     await setSession(env, chatId, session);
-    await sendEncodeMethodKeyboard(cfg.botToken, chatId, codec);
+    await sendEncodeMethodKeyboard(cfg.botToken, chatId);
     return;
   }
 
@@ -314,7 +295,7 @@ async function handleText(env, cfg, message) {
       } else {
         session.awaiting_filename = true;
         await setSession(env, chatId, session);
-        await promptFilename(cfg.botToken, chatId, null, session.default_name, false);
+        await promptFilename(cfg.botToken, chatId, session.default_name);
       }
     } else {
       await sendMessage(cfg.botToken, chatId, `✅ تم تسجيل القيمة: ${value}`);
@@ -332,14 +313,15 @@ async function handleText(env, cfg, message) {
     session.resolution = String(Number.parseInt(text, 10));
     session.awaiting_res = false;
     await setSession(env, chatId, session);
-    await continueAfterResolution(env, cfg.botToken, chatId, session);
+    await continueAfterResolution(env, cfg, chatId, session);
     return;
   }
 
   // ============ الاسم النهائي ============
   if (session.awaiting_filename) {
     session.filename = cleanFileName(text) || cleanFileName(session.default_name) || "video";
-    await askConfirmation(env, cfg, chatId, session);
+    session.awaiting_filename = false;
+    await startJob(env, cfg, chatId, session);
     return;
   }
 
@@ -388,25 +370,6 @@ async function handleCallback(env, cfg, query) {
 
   const session = (await getSession(env, chatId)) || {};
 
-  if (data === "confirm_action") {
-    if (!session.pending_confirmation) {
-      await editMessage(cfg.botToken, chatId, messageId, "⚠️ لا توجد عملية معلقة للتأكيد.");
-      return;
-    }
-    await confirmAndSend(env, cfg, chatId, session, messageId);
-    return;
-  }
-
-  if (data === "cancel_action") {
-    if (!session.pending_confirmation) {
-      await editMessage(cfg.botToken, chatId, messageId, "⚠️ لا توجد عملية معلقة للإلغاء.");
-      return;
-    }
-    await deleteSession(env, chatId);
-    await editMessage(cfg.botToken, chatId, messageId, "🚫 تم إلغاء العملية.");
-    return;
-  }
-
   if (data === "cancel") {
     await deleteSession(env, chatId);
     await editMessage(cfg.botToken, chatId, messageId, "🚫 تم إلغاء العملية.");
@@ -426,14 +389,12 @@ async function handleCallback(env, cfg, query) {
     session.codec = codec;
 
     if (codec === "audio") {
-      // مسار الصوت: لا دقة
       session.preset = "6";
       session.encode_method = "crf";
       session.awaiting_target_value = true;
       await setSession(env, chatId, session);
       await editMessage(cfg.botToken, chatId, messageId, "🎵 تم اختيار: صوت فقط\n\nأرسل معدل بت الصوت (من 6k إلى 510k)، مثال: 32k أو 48k:");
     } else {
-      // مسار الفيديو: إعداد سرعة AV1 ثم اختيار طريقة الترميز.
       session.awaiting_preset = true;
       await setSession(env, chatId, session);
       await editMessage(cfg.botToken, chatId, messageId, "🎞️ المرمّز المختار: AV1\n\n" + presetPrompt());
@@ -453,7 +414,7 @@ async function handleCallback(env, cfg, query) {
     return;
   }
 
-  // ============ 5. التسمية التلقائية (لوضع /setup) ============
+  // ============ التسمية التلقائية (لوضع /setup) ============
   if (data === "autoname_keep") {
     session.auto_naming = "source";
     delete session.series_title;
@@ -477,7 +438,7 @@ async function handleCallback(env, cfg, query) {
     return;
   }
 
-  // ============ 6. الدقة ============
+  // ============ الدقة ============
   if (data === "custom_res") {
     session.awaiting_res = true;
     await setSession(env, chatId, session);
@@ -489,7 +450,7 @@ async function handleCallback(env, cfg, query) {
     session.resolution = "auto";
     await setSession(env, chatId, session);
     await editMessage(cfg.botToken, chatId, messageId, "🎯 تم اختيار: نفس جودة الفيديو الأصلية");
-    await continueAfterResolution(env, cfg.botToken, chatId, session);
+    await continueAfterResolution(env, cfg, chatId, session);
     return;
   }
 
@@ -499,15 +460,360 @@ async function handleCallback(env, cfg, query) {
     session.resolution = resolution;
     await setSession(env, chatId, session);
     await editMessage(cfg.botToken, chatId, messageId, `🎯 تم اختيار الدقة: ${resolution}p`);
-    await continueAfterResolution(env, cfg.botToken, chatId, session);
+    await continueAfterResolution(env, cfg, chatId, session);
     return;
   }
 
   if (data === "name_skip") {
     session.filename = cleanFileName(session.default_name) || "video";
-    await askConfirmation(env, cfg, chatId, session);
+    session.awaiting_filename = false;
+    await startJob(env, cfg, chatId, session);
     return;
   }
+}
+
+// ---------------------------------------------------------------------------
+// بدء العمل ومتابعة التقدم
+// ---------------------------------------------------------------------------
+
+async function runAutomatic(env, cfg, chatId, preset, source, sourceName) {
+  const { name, episode } = await reserveAutoName(env, chatId, preset, sourceName);
+  const encodeMethod = isValidEncodeMethod(preset.codec || "av1", preset.encode_method)
+    ? preset.encode_method
+    : "crf";
+  const codec = preset.codec || "av1";
+  const savedPreset = String(preset.preset || preset.av1_preset || "6");
+  const presetValue = codec === "av1" && isValidPreset(codec, savedPreset) ? savedPreset : "6";
+  const savedTargetValue = normalizeTargetValue(codec, encodeMethod, preset.target_value || "");
+  const targetValue = savedTargetValue || (codec === "audio" ? "128k" : "28");
+
+  const autoSession = {
+    message_id: source.message_id,
+    url: source.url,
+    codec,
+    preset: presetValue,
+    encode_method: encodeMethod,
+    target_value: targetValue,
+    resolution: preset.resolution || "480",
+    filename: name,
+    reserved_episode: episode,
+  };
+
+  await startJob(env, cfg, chatId, autoSession);
+}
+
+// يبدأ العملية فورًا: يرسل رسالة التقدم، يحفظ حالتها، ثم يطلق GitHub Actions.
+async function startJob(env, cfg, chatId, session) {
+  if (!session.message_id && !session.url) {
+    await releaseEpisode(env, chatId, session.reserved_episode);
+    await deleteSession(env, chatId);
+    await sendMessage(cfg.botToken, chatId, "⚠️ لا يوجد فيديو أو رابط في هذه العملية. أرسل الفيديو أو الرابط من جديد.");
+    return;
+  }
+
+  const jobId = newJobId();
+  const sent = await sendMessageWithReturn(cfg.botToken, chatId, "⏳ جارٍ العمل...");
+  const meta = {
+    chat_id: chatId,
+    message_id: sent?.result?.message_id ?? null,
+    name: session.filename || "video",
+    status: "running",
+    last_text: "",
+    last_edit: 0,
+    last_stage: "",
+  };
+  await saveJob(env, jobId, meta);
+  await env.SESSIONS.put(`lastjob:${chatId}`, jobId, { expirationTtl: JOB_TTL_SECONDS });
+
+  const dispatched = await triggerGitHub(cfg, session, chatId, jobId);
+  if (!dispatched) {
+    await releaseEpisode(env, chatId, session.reserved_episode);
+    await deleteSession(env, chatId);
+    meta.status = "failed";
+    await saveJob(env, jobId, meta);
+    if (meta.message_id) {
+      await editMessage(cfg.botToken, chatId, meta.message_id, "❌ فشل إرسال المهمة إلى GitHub. تحقق من رمز GitHub ثم أعد المحاولة.");
+    }
+    return;
+  }
+
+  await deleteSession(env, chatId);
+  await updateJob(env, jobId, meta, true);
+}
+
+async function triggerGitHub(cfg, session, chatId, jobId) {
+  if (!cfg.githubToken) {
+    console.error("GITHUB_TOKEN is not configured");
+    return false;
+  }
+
+  const codec = session.codec || "av1";
+  const encodeMethod = isValidEncodeMethod(codec, session.encode_method) ? session.encode_method : "crf";
+  const targetValue = String(session.target_value || (codec === "audio" ? "128k" : "28"));
+
+  const body = {
+    ref: cfg.ref,
+    inputs: {
+      job_id: jobId,
+      progress_url: `${cfg.origin}/progress`,
+      message_id: session.message_id ? String(session.message_id) : "",
+      url: session.url || "",
+      chat_id: String(chatId),
+      filename: session.filename || "video",
+      codec,
+      preset: session.preset || "6",
+      encode_method: encodeMethod,
+      target_value: targetValue,
+      resolution: session.resolution || "480",
+      frame_rate: "24",
+    },
+  };
+
+  const response = await fetch(
+    `https://api.github.com/repos/${cfg.repo}/actions/workflows/${cfg.workflow}/dispatches`,
+    {
+      method: "POST",
+      headers: githubHeaders(cfg),
+      body: JSON.stringify(body),
+    },
+  );
+
+  if (!response.ok) {
+    console.error("GitHub workflow dispatch failed:", {
+      status: response.status,
+      repository: cfg.repo,
+      workflow: cfg.workflow,
+      detail: (await response.text()).slice(0, 1500),
+    });
+    return false;
+  }
+  return true;
+}
+
+function githubHeaders(cfg) {
+  return {
+    Authorization: `Bearer ${cfg.githubToken}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "Cloudflare-Worker",
+  };
+}
+
+function newJobId() {
+  const bytes = new Uint8Array(5);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------------------------------------------------------------------------
+// استقبال التقدم من GitHub Actions
+// ---------------------------------------------------------------------------
+
+async function handleProgress(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return new Response("Bad request", { status: 400 });
+  }
+
+  const jobId = String(body.job_id || "");
+  if (!/^[a-f0-9]{10}$/.test(jobId)) {
+    return new Response("Bad job", { status: 400 });
+  }
+
+  const meta = await getJob(env, jobId);
+  if (!meta) {
+    return new Response("Unknown job", { status: 404 });
+  }
+
+  const kind = String(body.kind || "");
+  const percent = clampPercent(body.percent);
+  let force = false;
+
+  if (kind === "split") {
+    const total = Number.parseInt(body.total, 10);
+    if (total > 0) {
+      await env.SESSIONS.put(`job:${jobId}:total`, String(total), { expirationTtl: JOB_TTL_SECONDS });
+    }
+  } else if (kind === "download") {
+    await putNumber(env, `job:${jobId}:dl`, percent);
+    force = percent >= 100;
+  } else if (kind === "encode") {
+    const chunk = String(body.chunk ?? "0").replace(/[^0-9]/g, "") || "0";
+    const key = `job:${jobId}:c:${chunk}`;
+    const previous = Number(await env.SESSIONS.get(key)) || 0;
+    const next = Math.max(previous, percent);
+    await env.SESSIONS.put(key, String(next), { expirationTtl: JOB_TTL_SECONDS });
+    force = next >= 100 && previous < 100;
+  } else if (kind === "upload") {
+    await putNumber(env, `job:${jobId}:up`, percent);
+    force = percent >= 100;
+  } else if (kind === "failed") {
+    meta.status = "failed";
+    force = true;
+  } else {
+    return new Response("Unknown kind", { status: 400 });
+  }
+
+  await updateJob(env, jobId, meta, force);
+  return ok();
+}
+
+async function collectJobState(env, jobId) {
+  const [dl, up, total, list] = await Promise.all([
+    env.SESSIONS.get(`job:${jobId}:dl`),
+    env.SESSIONS.get(`job:${jobId}:up`),
+    env.SESSIONS.get(`job:${jobId}:total`),
+    env.SESSIONS.list({ prefix: `job:${jobId}:c:` }),
+  ]);
+  const values = await Promise.all(list.keys.map((k) => env.SESSIONS.get(k.name)));
+  return {
+    dl: Number(dl) || 0,
+    up: Number(up) || 0,
+    total: Number(total) || 0,
+    chunks: values.map((v) => Number(v) || 0),
+  };
+}
+
+function encodePercent(state) {
+  if (state.chunks.length === 0 && state.total === 0) return 0;
+  const sum = state.chunks.reduce((a, b) => a + b, 0);
+  const count = state.total || state.chunks.length || 1;
+  return Math.min(100, Math.round(sum / count));
+}
+
+function activeStage(state) {
+  const doneChunks = state.chunks.filter((c) => c >= 100).length;
+  const encodeDone = state.total > 0 && doneChunks >= state.total;
+  if (state.up > 0 || encodeDone) return "upload";
+  if (state.dl >= 100 || state.chunks.some((c) => c > 0)) return "encode";
+  return "download";
+}
+
+function renderProgress(state, active, meta) {
+  const finished = meta.status === "done" || state.up >= 100;
+  const titles = { download: "تحميل الملف", encode: "ضغط الملف", upload: "رفع الملف" };
+  const order = ["download", "encode", "upload"];
+  const percents = { download: state.dl, encode: encodePercent(state), upload: state.up };
+  const doneChunks = state.chunks.filter((c) => c >= 100).length;
+
+  const lines = ["📊 تقدم العملية", ""];
+  if (meta.name) lines.push(`📁 ${meta.name}`, "");
+
+  order.forEach((stage, i) => {
+    let status;
+    if (finished) status = "done";
+    else if (stage === active) status = "active";
+    else if (i < order.indexOf(active)) status = "done";
+    else status = "pending";
+
+    const icon = status === "done" ? "✅" : status === "active" ? "🔄" : "⏳";
+    lines.push(`${icon} ${i + 1}/3 ${titles[stage]}`);
+
+    if (status === "active") {
+      const pct = percents[stage];
+      lines.push(`${progressBar(pct)} ${pct}%`);
+      if (stage === "encode" && state.total > 0) {
+        lines.push(`🧩 ${doneChunks}/${state.total} جزء`);
+      }
+    }
+  });
+
+  if (meta.status === "failed") lines.push("", "❌ فشلت العملية");
+  else if (meta.status === "cancelled") lines.push("", "🚫 تم إلغاء العملية");
+  else if (finished) lines.push("", "✅ تم إرسال الملف");
+
+  return lines.join("\n");
+}
+
+function progressBar(percent) {
+  const filled = Math.round((percent / 100) * BAR_LENGTH);
+  return "█".repeat(filled) + "░".repeat(BAR_LENGTH - filled);
+}
+
+// يعيد رسم رسالة التقدم. التعديل محدود بحد أدنى 5 ثوانٍ، إلا عند تغيّر المرحلة أو الاكتمال أو الفشل.
+async function updateJob(env, jobId, meta, force = false) {
+  const state = await collectJobState(env, jobId);
+  const active = activeStage(state);
+  const text = renderProgress(state, active, meta);
+
+  if (text === meta.last_text) return;
+
+  const now = Date.now();
+  const stageChanged = active !== meta.last_stage;
+  if (!force && !stageChanged && now - (meta.last_edit || 0) < EDIT_INTERVAL_MS) return;
+
+  let delivered = false;
+  if (meta.message_id) {
+    const res = await sendTelegram(env.BOT_TOKEN, "editMessageText", {
+      chat_id: meta.chat_id,
+      message_id: meta.message_id,
+      text,
+    });
+    delivered = Boolean(res && res.ok);
+  }
+  if (!delivered) {
+    // الرسالة محذوفة أو تعذر تعديلها: نرسل رسالة جديدة ونتابع عليها.
+    const sent = await sendMessageWithReturn(env.BOT_TOKEN, meta.chat_id, text);
+    meta.message_id = sent?.result?.message_id ?? meta.message_id;
+  }
+
+  meta.last_text = text;
+  meta.last_edit = now;
+  meta.last_stage = active;
+  await saveJob(env, jobId, meta);
+}
+
+// ---------------------------------------------------------------------------
+// /cancel_job — إلغاء آخر عملية جارية عبر GitHub API
+// ---------------------------------------------------------------------------
+
+async function cancelLastJob(env, cfg, chatId) {
+  const jobId = await env.SESSIONS.get(`lastjob:${chatId}`);
+  if (!jobId) {
+    await sendMessage(cfg.botToken, chatId, "لا توجد عملية سابقة لإلغائها.");
+    return;
+  }
+
+  const meta = await getJob(env, jobId);
+  if (!meta || meta.status !== "running") {
+    await sendMessage(cfg.botToken, chatId, "آخر عملية لم تعد جارية.");
+    return;
+  }
+
+  const run = await findRunByJobId(cfg, jobId);
+  if (!run) {
+    await sendMessage(cfg.botToken, chatId, "لم أجد العملية في GitHub، ربما انتهت للتو.");
+    return;
+  }
+
+  const res = await fetch(`https://api.github.com/repos/${cfg.repo}/actions/runs/${run.id}/cancel`, {
+    method: "POST",
+    headers: githubHeaders(cfg),
+  });
+  if (!res.ok && res.status !== 202) {
+    await sendMessage(cfg.botToken, chatId, `❌ تعذر إلغاء العملية (رمز GitHub: ${res.status}).`);
+    return;
+  }
+
+  meta.status = "cancelled";
+  await saveJob(env, jobId, meta);
+  await updateJob(env, jobId, meta, true);
+}
+
+async function findRunByJobId(cfg, jobId) {
+  for (const status of ["in_progress", "queued"]) {
+    const res = await fetch(
+      `https://api.github.com/repos/${cfg.repo}/actions/runs?status=${status}&per_page=50`,
+      { headers: githubHeaders(cfg) },
+    );
+    if (!res.ok) continue;
+    const data = await res.json();
+    const run = (data.workflow_runs || []).find((r) => (r.display_title || "").includes(jobId));
+    if (run) return run;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -644,215 +950,14 @@ async function releaseEpisode(env, chatId, episode) {
   }
 }
 
-async function runAutomatic(env, cfg, chatId, preset, source, sourceName, label) {
-  const { name, episode } = await reserveAutoName(env, chatId, preset, sourceName);
-  const encodeMethod = isValidEncodeMethod(preset.codec || "av1", preset.encode_method)
-    ? preset.encode_method
-    : "crf";
-  const codec = preset.codec || "av1";
-  const savedPreset = String(preset.preset || preset.av1_preset || "6");
-  const presetValue = codec === "av1" && isValidPreset(codec, savedPreset) ? savedPreset : "6";
-  const savedTargetValue = normalizeTargetValue(codec, encodeMethod, preset.target_value || "");
-  const targetValue = savedTargetValue || (codec === "audio" ? "128k" : "28");
-  const autoSession = {
-    message_id: source.message_id,
-    url: source.url,
-    codec,
-    preset: presetValue,
-    encode_method: encodeMethod,
-    target_value: targetValue,
-    resolution: preset.resolution || "480",
-    filename: name,
-    reserved_episode: episode,
-    pending_confirmation: false,
-  };
-
-  const startMessage = await sendMessageWithReturn(cfg.botToken, chatId, `${label}: ${name}`);
-  autoSession.progress_message_id = startMessage?.result?.message_id ?? null;
-  await finalizeAndTrigger(env, cfg, chatId, autoSession, false);
-}
-
 // ---------------------------------------------------------------------------
-// التأكيد والإرسال
+// النصوص
 // ---------------------------------------------------------------------------
-
-function confirmKeyboardMarkup() {
-  return {
-    inline_keyboard: [
-      [
-        { text: "✅ تأكيد", callback_data: "confirm_action" },
-        { text: "🚫 إلغاء", callback_data: "cancel_action" },
-      ],
-    ],
-  };
-}
-
-async function askConfirmation(env, cfg, chatId, session) {
-  // [إصلاح] كتابة واحدة فقط للجلسة بدل كتابتين متتاليتين (أولاهما بـ confirmation_message_id فارغ).
-  // الكتابة المزدوجة القديمة كانت تفتح نافذة قصيرة لسباق قراءة/كتابة في KV: لو وصل تأكيد المستخدم
-  // في تلك اللحظة، كان confirmation_message_id يُقرأ فارغًا فيتحول progress_message_id لاحقًا
-  // لسلسلة فارغة تصل بصمت لـ GitHub Actions (بلا أي خطأ ظاهر في السجل).
-  session.awaiting_filename = false;
-  session.pending_confirmation = true;
-  await setSession(env, chatId, session);
-
-  const summary = buildSummaryMessage(session);
-  const sent = await sendMessageWithReturn(
-    cfg.botToken,
-    chatId,
-    `📋 ملخص العملية:\n${summary}\n\nهل تريد تأكيد الإرسال؟`,
-    confirmKeyboardMarkup(),
-  );
-  session.confirmation_message_id = sent?.result?.message_id ?? null;
-  await setSession(env, chatId, session);
-}
-
-async function confirmAndSend(env, cfg, chatId, session, messageId) {
-  session.pending_confirmation = false;
-  // [إصلاح] let بدل const: لو لم يصل أي معرف صالح (لا من زر الضغط ولا من الجلسة)،
-  // ننشئ رسالة جديدة فورًا بدل أن نكمل بمعرف فارغ يُسكت كل تحديثات التقدم لاحقًا.
-  let progressMessageId = messageId || session.confirmation_message_id || null;
-
-  const text = "✅ تم تأكيد العملية. جارٍ الإرسال...";
-  if (progressMessageId) {
-    await editMessage(cfg.botToken, chatId, progressMessageId, text);
-  } else {
-    const sent = await sendMessageWithReturn(cfg.botToken, chatId, text);
-    progressMessageId = sent?.result?.message_id ?? null;
-  }
-
-  session.progress_message_id = progressMessageId;
-  await setSession(env, chatId, session);
-  await finalizeAndTrigger(env, cfg, chatId, session, true);
-}
-
-async function finalizeAndTrigger(env, cfg, chatId, session, canRetry) {
-  if (!session.message_id && !session.url) {
-    await releaseEpisode(env, chatId, session.reserved_episode);
-    await deleteSession(env, chatId);
-    await sendMessage(cfg.botToken, chatId, "⚠️ لا يوجد فيديو أو رابط في هذه العملية. أرسل الفيديو أو الرابط من جديد.");
-    return;
-  }
-
-  const success = await triggerGitHub(cfg, session, chatId);
-  if (success) {
-    await deleteSession(env, chatId);
-    await sendMessage(cfg.botToken, chatId, "✅ تم إرسال المهمة إلى مصنع الضغط السحابي.");
-    return;
-  }
-
-  await releaseEpisode(env, chatId, session.reserved_episode);
-  if (canRetry) {
-    session.pending_confirmation = true;
-    await setSession(env, chatId, session);
-    await sendMessage(
-      cfg.botToken,
-      chatId,
-      "❌ فشل إرسال المهمة إلى GitHub. تحقق من سجل العامل ورمز GitHub.\nأرسل /confirm لإعادة المحاولة أو /cancel للإلغاء.",
-    );
-  } else {
-    await deleteSession(env, chatId);
-    await sendMessage(cfg.botToken, chatId, "❌ فشل إرسال المهمة إلى GitHub. تحقق من سجل العامل ورمز GitHub ثم أعد إرسال الفيديو.");
-  }
-}
-
-async function triggerGitHub(cfg, session, chatId) {
-  if (!cfg.githubToken) {
-    console.error("GITHUB_TOKEN is not configured");
-    return false;
-  }
-
-  // [إصلاح] شبكة أمان أخيرة: لو progress_message_id وصل فارغًا رغم كل الإصلاحات السابقة
-  // (مثلاً مهمة قديمة أو خطأ غير متوقع)، أخبر المستخدم صراحة بدل الصمت التام.
-  if (!session.progress_message_id) {
-    await sendMessage(
-      cfg.botToken,
-      chatId,
-      "⚠️ تنبيه: لن تظهر تحديثات التقدم لهذه المهمة (تعذر إنشاء رسالة التتبع). سيصلك الملف عند الانتهاء رغم ذلك.",
-    );
-  }
-
-  const codec = session.codec || "av1";
-  const encodeMethod = isValidEncodeMethod(codec, session.encode_method) ? session.encode_method : "crf";
-  const targetValue = String(session.target_value || (codec === "audio" ? "128k" : "28"));
-
-  const body = {
-    ref: cfg.ref,
-    inputs: {
-      message_id: session.message_id ? String(session.message_id) : "",
-      url: session.url || "",
-      chat_id: String(chatId),
-      progress_message_id: session.progress_message_id ? String(session.progress_message_id) : "",
-      filename: session.filename || "video",
-      codec: session.codec || "av1",
-      preset: session.preset || "6",
-      encode_method: encodeMethod,
-      target_value: targetValue,
-      resolution: session.resolution || "480",
-      frame_rate: "24",
-    },
-  };
-
-  const response = await fetch(
-    `https://api.github.com/repos/${cfg.repo}/actions/workflows/${cfg.workflow}/dispatches`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${cfg.githubToken}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "Cloudflare-Worker",
-      },
-      body: JSON.stringify(body),
-    },
-  );
-
-  const responseText = await response.text();
-  if (!response.ok) {
-    console.error("GitHub workflow dispatch failed:", {
-      status: response.status,
-      repository: cfg.repo,
-      workflow: cfg.workflow,
-      detail: responseText.slice(0, 1500),
-    });
-    return false;
-  }
-
-  console.log("GitHub workflow dispatched:", {
-    status: response.status,
-    repository: cfg.repo,
-    workflow: cfg.workflow,
-  });
-  return true;
-}
-
-// ---------------------------------------------------------------------------
-// النصوص والملخصات
-// ---------------------------------------------------------------------------
-
-function buildSummaryMessage(session) {
-  const codecLabel = session.codec === "audio" ? "صوت فقط" : "AV1";
-  const methodLabel = session.codec === "audio" ? "استخراج صوت" : session.encode_method === "twopass" ? "Two-Pass" : "CRF";
-  const resolutionLabel = resolutionText(session.resolution);
-  const lines = [
-    `📁 اسم الملف: ${session.filename || "غير محدد"}`,
-    `🎞️ المرمّز: ${codecLabel}`,
-    `🏎️ السرعة: ${session.preset || "-"}`,
-    `🎛️ الطريقة: ${methodLabel}`,
-    `📊 ${session.codec === "audio" ? "معدل البت" : "قيمة CRF/معدل البت"}: ${session.target_value || "-"}`,
-  ];
-  if (session.codec !== "audio") {
-    lines.push(`🎯 الدقة: ${resolutionLabel}`);
-    lines.push(`🔊 الصوت: ${VIDEO_AUDIO_LABEL}`);
-  }
-  return lines.join("\n");
-}
 
 function presetStatusText(preset) {
   if (!preset) return "لا يوجد إعداد محفوظ.";
   const codecLabel = preset.codec === "audio" ? "صوت فقط" : "AV1";
   const methodLabel = preset.codec === "audio" ? "استخراج صوت" : preset.encode_method === "twopass" ? "Two-Pass" : "CRF";
-  const resolutionLabel = resolutionText(preset.resolution);
   const lines = [
     `المرمّز: ${codecLabel}`,
     `السرعة: ${preset.preset || "-"}`,
@@ -860,7 +965,7 @@ function presetStatusText(preset) {
     `${preset.codec === "audio" ? "معدل البت" : "قيمة CRF/معدل البت"}: ${preset.target_value}`,
   ];
   if (preset.codec !== "audio") {
-    lines.push(`الدقة: ${resolutionLabel}`);
+    lines.push(`الدقة: ${resolutionText(preset.resolution)}`);
     lines.push(`الصوت: ${VIDEO_AUDIO_LABEL}`);
   }
   if (preset.auto_naming === "series" && preset.series_title && preset.next_episode) {
@@ -886,14 +991,9 @@ function startMessage(preset) {
     "/setup لحفظ إعداد تلقائي",
     "/preset لعرض الإعداد المحفوظ",
     "/auto_on و /auto_off لتشغيل أو إيقاف الوضع التلقائي",
-    "/cancel لإلغاء أي عملية جارية",
+    "/cancel_job لإلغاء آخر عملية جارية",
+    "/cancel لإلغاء إعداد قيد التنفيذ",
     "",
-    "🎯 خيارات الدقة تشمل:",
-    "- دقة ثابتة (240p إلى 1080p)",
-    "- دقة مخصصة",
-    "- نفس جودة الفيديو الأصلية (auto)",
-    "",
-    preset?.active ? "" : null,
     preset?.active ? "▶️ الوضع التلقائي مفعّل حالياً." : null,
   ]
     .filter((line) => line !== null && line !== undefined)
@@ -970,8 +1070,13 @@ function encodeMethodPrompt(codec, method) {
   return "أرسل معدل البت المستهدف، مثل 250k أو 1000k:";
 }
 
+function clampPercent(value) {
+  const n = Math.round(Number(value) || 0);
+  return Math.max(0, Math.min(100, n));
+}
+
 // ---------------------------------------------------------------------------
-// الجلسات والإعدادات المحفوظة (KV)
+// الجلسات والإعدادات والمهام (KV)
 // ---------------------------------------------------------------------------
 
 function ok() {
@@ -1002,15 +1107,28 @@ async function setPreset(env, chatId, preset) {
   await env.SESSIONS.put(`preset:${chatId}`, JSON.stringify(preset));
 }
 
-async function continueAfterResolution(env, botToken, chatId, session) {
+async function getJob(env, jobId) {
+  const raw = await env.SESSIONS.get(`job:${jobId}:meta`);
+  return raw ? JSON.parse(raw) : null;
+}
+
+async function saveJob(env, jobId, meta) {
+  await env.SESSIONS.put(`job:${jobId}:meta`, JSON.stringify(meta), { expirationTtl: JOB_TTL_SECONDS });
+}
+
+async function putNumber(env, key, value) {
+  await env.SESSIONS.put(key, String(value), { expirationTtl: JOB_TTL_SECONDS });
+}
+
+async function continueAfterResolution(env, cfg, chatId, session) {
   if (session.configuring_preset) {
-    await sendAutoNamingKeyboard(botToken, chatId);
+    await sendAutoNamingKeyboard(cfg.botToken, chatId);
     return;
   }
 
   session.awaiting_filename = true;
   await setSession(env, chatId, session);
-  await promptFilename(botToken, chatId, null, session.default_name, false);
+  await promptFilename(cfg.botToken, chatId, session.default_name);
 }
 
 async function savePresetAndConfirm(env, botToken, chatId, session) {
@@ -1044,7 +1162,7 @@ async function savePresetAndConfirm(env, botToken, chatId, session) {
 // لوحات المفاتيح
 // ---------------------------------------------------------------------------
 
-async function promptFilename(botToken, chatId, editMessageId, defaultName, useEdit) {
+async function promptFilename(botToken, chatId, defaultName) {
   const text = defaultName
     ? `الاسم المرفق: ${defaultName}\n\nأرسل اسماً جديداً، أو اضغط «✅ استخدام الاسم المرفق».`
     : "أرسل الاسم النهائي للملف:";
@@ -1058,12 +1176,7 @@ async function promptFilename(botToken, chatId, editMessageId, defaultName, useE
     : {
         inline_keyboard: [[{ text: "🚫 إلغاء", callback_data: "cancel" }]],
       };
-
-  if (useEdit && editMessageId) {
-    await editMessage(botToken, chatId, editMessageId, text, keyboard);
-  } else {
-    await sendMessage(botToken, chatId, text, keyboard);
-  }
+  await sendMessage(botToken, chatId, text, keyboard);
 }
 
 async function sendCodecKeyboard(botToken, chatId) {
@@ -1078,17 +1191,14 @@ async function sendCodecKeyboard(botToken, chatId) {
 }
 
 async function sendEncodeMethodKeyboard(botToken, chatId) {
-  await sendMessage(botToken, chatId, "🎛️ اختر طريقة ترميز AV1:", encodeMethodKeyboardMarkup());
-}
-
-function encodeMethodKeyboardMarkup() {
-  return {
+  const keyboard = {
     inline_keyboard: [
       [{ text: "🎚️ ضغط ذكي (CRF)", callback_data: "encmethod_crf" }],
       [{ text: "⚖️ حجم مضبوط (Two-Pass)", callback_data: "encmethod_twopass" }],
       [{ text: "🚫 إلغاء", callback_data: "cancel" }],
     ],
   };
+  await sendMessage(botToken, chatId, "🎛️ اختر طريقة ترميز AV1:", keyboard);
 }
 
 async function sendAutoNamingKeyboard(botToken, chatId) {
