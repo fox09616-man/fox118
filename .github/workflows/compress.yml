@@ -230,7 +230,7 @@ jobs:
           def update(text, force=False):
               global last_edit
               now=time.monotonic()
-              if not force and now-last_edit<10: return
+              if not force and now-last_edit<5: return
               last_edit=now
               m=re.search(r'(\d{1,3})%',text)
               pct=int(m.group(1)) if m else (100 if 'اكتمل' in text else 0)
@@ -1041,7 +1041,7 @@ jobs:
                   try: sec=int(line.split('=',1)[1])/1e6
                   except ValueError: continue
                   now=time.monotonic()
-                  if now-last>=10:
+                  if now-last>=5:
                       last=now; percent=min(100,int(sec/dur*100)) if dur>0 else 0
                       print(f'[progress] الضغط — الجزء {chunk} ({label}): {percent}%',flush=True)
                       report(percent)
