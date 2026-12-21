@@ -7,6 +7,15 @@ keep_vars = true
 binding = "SESSIONS"
 id = "e8c226ec9e3c40afaa4f1f9b2ce4132b"
 
+[[durable_objects.bindings]]
+name = "JOBS"
+class_name = "JobState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["JobState"]
+
 [observability]
 enabled = true
 head_sampling_rate = 1
+
