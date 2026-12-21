@@ -134,7 +134,19 @@ jobs:
         if: github.event.inputs.codec != 'audio'
         run: |
           set -euo pipefail
-          sudo apt-get install -y libdav1d7 libopus0
+          apt_install() {
+            # يثبّت الحزم الناقصة فقط، بمهلات قصيرة وإعادة محاولة، بدل الانتظار الطويل عند بطء المرآة أو قفل dpkg.
+            local missing=() pkg attempt
+            for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
+            [ "${#missing[@]}" -eq 0 ] && return 0
+            local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            for attempt in 1 2 3; do
+              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
+            done
+            return 1
+          }
+          apt_install libdav1d7 libopus0
           export PATH="$HOME/codec-build/bin:$PATH"
           export LD_LIBRARY_PATH="$HOME/codec-build/lib:${LD_LIBRARY_PATH:-}"
 
@@ -201,8 +213,19 @@ jobs:
           CHAT_ID: ${{ github.event.inputs.chat_id }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg jq p7zip-full
+          apt_install() {
+            # يثبّت الحزم الناقصة فقط، بمهلات قصيرة وإعادة محاولة، بدل الانتظار الطويل عند بطء المرآة أو قفل dpkg.
+            local missing=() pkg attempt
+            for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
+            [ "${#missing[@]}" -eq 0 ] && return 0
+            local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            for attempt in 1 2 3; do
+              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
+            done
+            return 1
+          }
+          apt_install ffmpeg jq p7zip-full
           python3 -m venv "$HOME/.venvs/fetch"
           if [ -n "$MESSAGE_ID" ] || [[ "$VIDEO_URL" =~ ^https?://(t\.me|telegram\.me|telegram\.dog)/ ]]; then
             "$HOME/.venvs/fetch/bin/python" -m pip install --disable-pip-version-check telethon cryptg
@@ -213,7 +236,7 @@ jobs:
           cat > download_source.py <<'PY'
           import asyncio, concurrent.futures, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
           from pathlib import Path
-          sys.excepthook=lambda typ,val,tb: print('[download] failed: '+typ.__name__,file=sys.stderr)
+          sys.excepthook=lambda typ,val,tb: print('[download] failed: '+typ.__name__+': '+str(val),file=sys.stderr)
           URL=os.getenv('VIDEO_URL','').strip(); MID_ENV=os.getenv('MESSAGE_ID','').strip(); TG_RE=re.compile(r'^https?://(t\.me|telegram\.me|telegram\.dog)/',re.I)
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
           last_edit=0.0
@@ -401,7 +424,7 @@ jobs:
                   mime=(getattr(doc,'mime_type','') or '').lower()
                   names=[(getattr(attr,'file_name','') or '').lower() for attr in (getattr(doc,'attributes',[]) or [])]
                   supported=supported or mime.startswith(('video/','audio/')) or mime in ('application/zip','application/x-7z-compressed','application/vnd.rar','application/x-tar','application/gzip','application/x-gzip','application/x-bzip2','application/x-xz','application/zstd') or any(n.endswith(('.zip','.rar','.7z','.tar','.tgz','.tar.gz','.tar.bz2','.tar.xz','.gz','.bz2','.xz','.zst','.mp4','.mkv','.mov','.avi','.webm','.mp3','.m4a','.aac','.opus','.ogg','.wav','.flac')) for n in names)
-              if not supported: raise RuntimeError('رسالة تيليجرام لا تحتوي فيديو/صوتًا/أرشيفًا مدعومًا')
+              if not supported and doc is None: raise RuntimeError('رسالة تيليجرام لا تحتوي ملفًا')
               last=[0.0]
               def cb(done,total):
                   now=time.monotonic()
@@ -971,8 +994,19 @@ jobs:
       - name: تجهيز أدوات الترميز
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y libdav1d7 libopus0
+          apt_install() {
+            # يثبّت الحزم الناقصة فقط، بمهلات قصيرة وإعادة محاولة، بدل الانتظار الطويل عند بطء المرآة أو قفل dpkg.
+            local missing=() pkg attempt
+            for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
+            [ "${#missing[@]}" -eq 0 ] && return 0
+            local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            for attempt in 1 2 3; do
+              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
+            done
+            return 1
+          }
+          apt_install libdav1d7 libopus0
           echo "$HOME/codec-build/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$HOME/codec-build/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           export PATH="$HOME/codec-build/bin:$PATH"
@@ -1116,11 +1150,22 @@ jobs:
           CODEC: ${{ github.event.inputs.codec }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
+          apt_install() {
+            # يثبّت الحزم الناقصة فقط، بمهلات قصيرة وإعادة محاولة، بدل الانتظار الطويل عند بطء المرآة أو قفل dpkg.
+            local missing=() pkg attempt
+            for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
+            [ "${#missing[@]}" -eq 0 ] && return 0
+            local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            for attempt in 1 2 3; do
+              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
+            done
+            return 1
+          }
           if [ "$CODEC" = "audio" ]; then
-            sudo apt-get install -y ffmpeg
+            apt_install ffmpeg
           else
-            sudo apt-get install -y libdav1d7 libopus0
+            apt_install libdav1d7 libopus0
             echo "$HOME/codec-build/bin" >> "$GITHUB_PATH"
             echo "LD_LIBRARY_PATH=$HOME/codec-build/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           fi
@@ -1191,8 +1236,12 @@ jobs:
           fi
           test -s "$OUTPUT_FILE"
           echo "OUTPUT_FILE=$OUTPUT_FILE" >> "$GITHUB_ENV"
-          OUT_DUR=$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$OUTPUT_FILE" | cut -d. -f1)
-          echo "Final duration: ${OUT_DUR}s"
+          if [ "$OUTPUT_FILE" = "output.zip" ]; then
+            echo "Final output is an archive; duration is not measured."
+          else
+            OUT_DUR=$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$OUTPUT_FILE" | cut -d. -f1)
+            echo "Final duration: ${OUT_DUR}s"
+          fi
 
       - name: استخراج معلومات الناتج
         id: videoinfo
