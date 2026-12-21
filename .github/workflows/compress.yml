@@ -218,10 +218,11 @@ jobs:
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
           last_edit=0.0
           PARALLEL_MIN_BYTES=80*1024*1024  # أقل من هذا الحجم: اتصال واحد
-          def report(kind, percent, chunk=None, total=None):
+          def report(kind, percent, chunk=None, total=None, speed=None):
               # يرسل النسبة إلى الـ Worker الذي يجمعها ويعدّل رسالة التقدم.
               if not(PROGRESS_URL and JOB_ID): return
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if speed is not None: body['speed']=max(0,round(speed))
               if chunk is not None: body['chunk']=str(chunk)
               if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
@@ -234,9 +235,14 @@ jobs:
               last_edit=now
               m=re.search(r'(\d{1,3})%',text)
               pct=int(m.group(1)) if m else (100 if 'اكتمل' in text else 0)
-              report('download', pct)
+              speed=0.0
+              if DL['t'] is not None and now>DL['t']: speed=max(0.0,(DL['bytes']-DL['pb'])/(now-DL['t']))
+              DL['t']=now; DL['pb']=DL['bytes']
+              report('download', pct, speed=speed)
               print('[progress] '+text.replace('\n',' '),flush=True)
+          DL={'bytes':0,'t':None,'pb':0}
           def pct_text(done,total):
+              DL['bytes']=done
               return f'{min(100,done*100//total)}% ({done}/{total} bytes)' if total else f'{done} bytes'
           def pick_connections(total):
               mb=total/1048576
@@ -338,7 +344,7 @@ jobs:
               last=[0.0]
               def hook(d):
                   now=time.monotonic()
-                  if d.get('status')=='downloading' and now-last[0]>=10:
+                  if d.get('status')=='downloading' and now-last[0]>=5:
                       last[0]=now; done=d.get('downloaded_bytes',0); total=d.get('total_bytes') or d.get('total_bytes_estimate') or 0
                       update('تنزيل البث: '+pct_text(done,total))
               opts={'outtmpl':dest,'format':'bestvideo+bestaudio/best','merge_output_format':'mp4','noplaylist':True,'concurrent_fragment_downloads':4,'progress_hooks':[hook],'quiet':True,'no_warnings':True}
@@ -399,7 +405,7 @@ jobs:
               last=[0.0]
               def cb(done,total):
                   now=time.monotonic()
-                  if now-last[0]>=10:
+                  if now-last[0]>=5:
                       last[0]=now; update('تنزيل تيليجرام: '+pct_text(done,total))
               try:
                   for attempt in range(1,4):
@@ -556,9 +562,10 @@ jobs:
           cmd=[ffmpeg,'-progress','pipe:1','-nostats']+cmd
           proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True,bufsize=1); last=0
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
-          def report(kind, percent, chunk=None, total=None):
+          def report(kind, percent, chunk=None, total=None, speed=None):
               if not(PROGRESS_URL and JOB_ID): return
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if speed is not None: body['speed']=max(0,round(speed))
               if chunk is not None: body['chunk']=str(chunk)
               if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
@@ -572,10 +579,10 @@ jobs:
                   if now-last>=10:
                       last=now; percent=min(100,int(seconds/duration*100)) if duration>0 else 0
                       print(f'[progress] ضغط الصوت: {percent}%',flush=True)
-                      report('encode', percent, '000', 1)
+                      if os.getenv('CODEC')=='audio': report('encode', percent, '000', 1)
           rc=proc.wait()
           if rc: sys.exit(rc)
-          report('encode', 100, '000', 1)
+          if os.getenv('CODEC')=='audio': report('encode', 100, '000', 1)
           PY
           }
 
@@ -634,9 +641,10 @@ jobs:
           ffmpeg = os.environ.get("FFMPEG", "ffmpeg")
           ffprobe = os.environ.get("FFPROBE", "ffprobe")
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
-          def report(kind, percent, chunk=None, total=None):
+          def report(kind, percent, chunk=None, total=None, speed=None):
               if not(PROGRESS_URL and JOB_ID): return
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if speed is not None: body['speed']=max(0,round(speed))
               if chunk is not None: body['chunk']=str(chunk)
               if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
@@ -703,7 +711,7 @@ jobs:
                   if now-last_report>=10:
                       last_report=now; percent=completed*100//len(jobs)
                       print(f'[progress] ضغط الأرشيف الصوتي: {percent}%',flush=True)
-                      report('encode', percent, '000', 1)
+                      if os.getenv('CODEC')=='audio': report('encode', percent, '000', 1)
           result_map = {source: dest for source, dest, _ in results}
           if len(result_map) != len(audio):
               sys.exit("بعض الملفات الصوتية لم تُعالج")
@@ -719,7 +727,7 @@ jobs:
                       archive.write(item, rel, compress_type=method)
           if zip_path.stat().st_size == 0:
               sys.exit("الأرشيف الناتج فارغ")
-          report('encode', 100, '000', 1)
+          if os.getenv('CODEC')=='audio': report('encode', 100, '000', 1)
           print(f"Repacked ZIP: {len(audio)} audio files processed, {len(files)-len(audio)} other files preserved; {zip_path.stat().st_size} bytes")
           PY
             test -s audio_compressed.zip
@@ -1273,9 +1281,10 @@ jobs:
           from telethon import TelegramClient
           from telethon.sessions import StringSession
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
-          def report(kind, percent):
+          def report(kind, percent, speed=None):
               if not(PROGRESS_URL and JOB_ID): return
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
+              if speed is not None: body['speed']=max(0,round(speed))
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
               except Exception as e: print('[progress] report failed: '+str(getattr(e,"code",type(e).__name__)),flush=True)
@@ -1289,12 +1298,14 @@ jobs:
                   path=os.environ['FINAL_FILE_NAME']; size=os.path.getsize(path)
                   if size>2*1024**3: print(f'الملف يتجاوز حد تيليجرام الداخلي: {size} bytes',file=sys.stderr); return 1
                   last=[0.0]
+                  prev=[0,time.monotonic()]
                   def progress(current,total):
                       now=time.monotonic()
-                      if now-last[0]>=10:
+                      if now-last[0]>=5:
+                          speed=max(0.0,(current-prev[0])/max(1e-6,now-prev[1])); prev[0]=current; prev[1]=now
                           last[0]=now; total=total or size; percent=min(100,current*100//total) if total else 0
                           print(f'[progress] رفع الملف: {percent}%',flush=True)
-                          report('upload', percent)
+                          report('upload', percent, speed=speed)
                   report('upload', 0)
                   await client.send_file(int(channel),path,caption=os.environ['CAPTION'],force_document=True,progress_callback=progress)
                   report('upload', 100)
