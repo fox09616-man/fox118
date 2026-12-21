@@ -2,12 +2,14 @@
 // بوت تيليجرام لضغط الفيديو (Cloudflare Worker) ← يشغّل GitHub Actions
 //
 // Secrets:   BOT_TOKEN, GITHUB_TOKEN, BOT_PASSWORD
-// KV:        SESSIONS
+// KV:        SESSIONS            (الجلسات والإعدادات)
+// Durable Object:  JOBS  ←  class JobState   (حالة كل عملية: التقدم وتعديل الرسالة)
 // اختيارية:  WEBHOOK_SECRET, GITHUB_REPO, GITHUB_WORKFLOW, GITHUB_REF
 //
-// هذا الـ Worker هو الكاتب الوحيد لرسالة التقدم:
-//   - GitHub Actions يرسل النِّسب إلى /progress
-//   - الـ Worker يجمعها في KV ويعدّل الرسالة (بحد أدنى 5 ثوانٍ بين التعديلات)
+// فكرة التقدم:
+//   - كل عملية لها كائن JobState واحد، يستقبل تقارير GitHub Actions على التوالي (واحدًا بعد الآخر).
+//   - لكل جزء قيمة تبدأ من 0 وتزيد حتى 100؛ النسبة = مجموع قيم الأجزاء ÷ عددها.
+//   - الكائن هو الكاتب الوحيد لرسالة التقدم، ويعدّلها مرة كل 5 ثوانٍ على الأكثر.
 // ============================================================================
 
 const DEFAULT_REPO = "fox09616-man/fox118";
@@ -20,6 +22,7 @@ const AUTH_LOCK_SECONDS = 900;
 const SESSION_TTL_SECONDS = 3600;
 const JOB_TTL_SECONDS = 172800;
 const EDIT_INTERVAL_MS = 5000;
+const MAX_RENDER_RETRIES = 6;
 const BAR_LENGTH = 20;
 const MAX_NAME_LENGTH = 120;
 
@@ -81,6 +84,323 @@ export default {
     return ok();
   },
 };
+
+// ===========================================================================
+// JobState — حالة عملية واحدة (Durable Object)
+// ===========================================================================
+
+export class JobState {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.chain = Promise.resolve();
+  }
+
+  // كل الطلبات تُنفَّذ بالتتابع: لا تعارض بين تقارير الأجزاء المتوازية.
+  serialize(task) {
+    const run = this.chain.then(task, task);
+    this.chain = run.catch(() => {});
+    return run;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    let body = {};
+    if (request.method === "POST") {
+      try {
+        body = await request.json();
+      } catch {
+        body = {};
+      }
+    }
+    try {
+      return await this.serialize(() => this.route(path, body));
+    } catch (error) {
+      console.error("JobState error:", error?.message, error?.stack);
+      return new Response("Internal error", { status: 500 });
+    }
+  }
+
+  async alarm() {
+    await this.serialize(async () => {
+      const meta = await this.state.storage.get("meta");
+      if (meta) await this.render(meta, true);
+    });
+  }
+
+  async route(path, body) {
+    if (path === "/init") return this.init(body);
+
+    const meta = await this.state.storage.get("meta");
+    if (!meta) return new Response("Unknown job", { status: 404 });
+
+    if (path === "/status") return jsonResponse({ status: meta.status });
+    if (path === "/report") return this.report(body, meta);
+    if (path === "/cancel") {
+      meta.status = "cancelled";
+      await this.save(meta);
+      await this.render(meta, true);
+      return ok();
+    }
+    return new Response("Not found", { status: 404 });
+  }
+
+  async init(body) {
+    const meta = {
+      chat_id: body.chat_id,
+      name: String(body.name || "video"),
+      message_id: null,
+      status: "running",
+      total: 0,          // عدد الأجزاء (يُعرف بعد التقطيع)
+      chunks: {},        // رقم الجزء → نسبته (0..100)
+      dl: 0,
+      dl_speed: 0,
+      up: 0,
+      up_speed: 0,
+      last_text: "",
+      last_edit: 0,
+      retries: 0,
+    };
+    await this.save(meta);
+    await this.render(meta, true);
+    return ok();
+  }
+
+  async report(body, meta) {
+    const kind = String(body.kind || "");
+    const percent = clampPercent(body.percent);
+    // الإجبار على الرسم الفوري للحالات النهائية فقط؛ البقية تلتزم بمرة كل 5 ثوانٍ.
+    let force = false;
+
+    if (kind === "split") {
+      const total = Number.parseInt(body.total, 10);
+      if (total > 0) meta.total = total;
+    } else if (kind === "download") {
+      meta.dl = Math.max(meta.dl, percent);
+      meta.dl_speed = percent >= 100 ? 0 : Math.max(0, Number(body.speed) || 0);
+    } else if (kind === "encode") {
+      const key = chunkKey(body.chunk);
+      const previous = meta.chunks[key] || 0;
+      const next = Math.max(previous, percent);
+      meta.chunks[key] = next;
+    } else if (kind === "upload") {
+      meta.up = Math.max(meta.up, percent);
+      meta.up_speed = percent >= 100 ? 0 : Math.max(0, Number(body.speed) || 0);
+      force = percent >= 100;
+    } else if (kind === "failed") {
+      meta.status = "failed";
+      force = true;
+    } else {
+      return new Response("Unknown kind", { status: 400 });
+    }
+
+    await this.save(meta);
+    await this.render(meta, force);
+    return ok();
+  }
+
+  async save(meta) {
+    await this.state.storage.put("meta", meta);
+  }
+
+  // يرسم الرسالة. التعديل لا يتجاوز مرة كل 5 ثوانٍ؛ وما يتأخر يُرسم لاحقًا بمنبّه (alarm) بآخر حالة.
+  async render(meta, force) {
+    const now = Date.now();
+    if (!force && meta.message_id && now - (meta.last_edit || 0) < EDIT_INTERVAL_MS) {
+      await this.state.storage.setAlarm((meta.last_edit || 0) + EDIT_INTERVAL_MS);
+      return;
+    }
+
+    const text = renderProgress(meta);
+    if (text === meta.last_text) return;
+
+    let delivered = false;
+    if (meta.message_id) {
+      const res = await sendTelegram(this.env.BOT_TOKEN, "editMessageText", {
+        chat_id: meta.chat_id,
+        message_id: meta.message_id,
+        text,
+      });
+      if (res.ok) {
+        delivered = true;
+      } else {
+        const description = String(res.description || "");
+        if (description.includes("message is not modified")) {
+          delivered = true;
+        } else if (!isMessageGone(description)) {
+          // ضغط مؤقت أو خطأ عابر: لا نرسل رسالة جديدة أبدًا هنا، بل نعيد المحاولة لاحقًا.
+          await this.retryLater(meta);
+          return;
+        }
+      }
+    }
+
+    if (!delivered) {
+      // لا توجد رسالة بعد، أو حُذفت الرسالة الأصلية: رسالة واحدة جديدة نتابع عليها.
+      const sent = await sendTelegram(this.env.BOT_TOKEN, "sendMessage", {
+        chat_id: meta.chat_id,
+        text,
+      });
+      if (!sent.ok) {
+        await this.retryLater(meta);
+        return;
+      }
+      meta.message_id = sent.result.message_id;
+    }
+
+    meta.last_text = text;
+    meta.last_edit = Date.now();
+    meta.retries = 0;
+    await this.save(meta);
+  }
+
+  async retryLater(meta) {
+    meta.retries = (meta.retries || 0) + 1;
+    await this.save(meta);
+    if (meta.retries <= MAX_RENDER_RETRIES) {
+      await this.state.storage.setAlarm(Date.now() + EDIT_INTERVAL_MS);
+    }
+  }
+}
+
+function isMessageGone(description) {
+  return (
+    description.includes("message to edit not found") ||
+    description.includes("MESSAGE_ID_INVALID") ||
+    description.includes("message can't be edited")
+  );
+}
+
+function chunkKey(chunk) {
+  const digits = String(chunk ?? "0").replace(/[^0-9]/g, "") || "0";
+  return digits.padStart(3, "0");
+}
+
+// ---------------------------------------------------------------------------
+// رسم رسالة التقدم
+// ---------------------------------------------------------------------------
+
+function progressState(meta) {
+  // لكل جزء قيمة ابتدائية 0؛ النسبة = (مجموع القيم) ÷ (عدد الأجزاء الكلي).
+  const count = meta.total > 0 ? meta.total : Object.keys(meta.chunks).length;
+  let sum = 0;
+  let done = 0;
+  if (meta.total > 0) {
+    for (let i = 0; i < meta.total; i += 1) {
+      const value = meta.chunks[String(i).padStart(3, "0")] || 0;
+      sum += value;
+      if (value >= 100) done += 1;
+    }
+  } else {
+    for (const value of Object.values(meta.chunks)) {
+      sum += value;
+      if (value >= 100) done += 1;
+    }
+  }
+  return {
+    count,
+    done,
+    encodePercent: count > 0 ? Math.min(100, Math.floor(sum / count)) : 0,
+    encodeStarted: sum > 0,
+  };
+}
+
+function activeStage(meta, enc) {
+  const encodeDone = meta.total > 0 && enc.done >= meta.total;
+  if (meta.up > 0 || encodeDone) return "upload";
+  if (meta.dl >= 100 || enc.encodeStarted) return "encode";
+  return "download";
+}
+
+function renderProgress(meta) {
+  const enc = progressState(meta);
+  const finished = meta.status === "done" || meta.up >= 100;
+  const active = activeStage(meta, enc);
+  const order = ["download", "encode", "upload"];
+  const titles = { download: "تحميل الملف", encode: "ضغط الملف", upload: "رفع الملف" };
+  const percents = { download: meta.dl, encode: enc.encodePercent, upload: meta.up };
+  const speeds = { download: meta.dl_speed, upload: meta.up_speed };
+
+  const lines = ["📊 تقدم العملية", ""];
+  if (meta.name) lines.push(`📁 ${meta.name}`, "");
+
+  order.forEach((stage, i) => {
+    let status;
+    if (finished) status = "done";
+    else if (stage === active) status = "active";
+    else if (i < order.indexOf(active)) status = "done";
+    else status = "pending";
+
+    const icon = status === "done" ? "✅" : status === "active" ? "🔄" : "⏳";
+    lines.push(`${icon} ${i + 1}/3 ${titles[stage]}`);
+
+    if (status === "active") {
+      const pct = percents[stage];
+      lines.push(`${progressBar(pct)} ${pct}%`);
+      if (stage === "encode" && enc.count > 0) {
+        lines.push(`🧩 ${enc.done}/${enc.count} جزء`);
+      }
+      if ((stage === "download" || stage === "upload") && speeds[stage] > 0) {
+        lines.push(`⚡ ${formatSpeed(speeds[stage])}`);
+      }
+    }
+  });
+
+  if (meta.status === "failed") lines.push("", "❌ فشلت العملية");
+  else if (meta.status === "cancelled") lines.push("", "🚫 تم إلغاء العملية");
+  else if (finished) lines.push("", "✅ تم إرسال الملف");
+
+  return lines.join("\n");
+}
+
+function progressBar(percent) {
+  const filled = Math.round((percent / 100) * BAR_LENGTH);
+  return "█".repeat(filled) + "░".repeat(BAR_LENGTH - filled);
+}
+
+function formatSpeed(bytesPerSecond) {
+  const mb = bytesPerSecond / 1048576;
+  if (mb >= 1) return `${mb.toFixed(1)} MB/s`;
+  return `${Math.round(bytesPerSecond / 1024)} KB/s`;
+}
+
+function clampPercent(value) {
+  const n = Math.round(Number(value) || 0);
+  return Math.max(0, Math.min(100, n));
+}
+
+// ---------------------------------------------------------------------------
+// استقبال التقدم من GitHub Actions ← إلى كائن العملية
+// ---------------------------------------------------------------------------
+
+function jobStub(env, jobId) {
+  return env.JOBS.get(env.JOBS.idFromName(jobId));
+}
+
+async function handleProgress(request, env) {
+  if (!env.JOBS) return new Response("JOBS binding missing", { status: 500 });
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return new Response("Bad request", { status: 400 });
+  }
+
+  const jobId = String(body.job_id || "");
+  if (!/^[a-f0-9]{10}$/.test(jobId)) {
+    return new Response("Bad job", { status: 400 });
+  }
+  if (!["split", "download", "encode", "upload", "failed"].includes(String(body.kind || ""))) {
+    return new Response("Unknown kind", { status: 400 });
+  }
+
+  const response = await jobStub(env, jobId).fetch("https://job/report", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return new Response(await response.text(), { status: response.status });
+}
 
 // ---------------------------------------------------------------------------
 // المعالجات الرئيسية
@@ -473,7 +793,7 @@ async function handleCallback(env, cfg, query) {
 }
 
 // ---------------------------------------------------------------------------
-// بدء العمل ومتابعة التقدم
+// بدء العمل وإلغاؤه
 // ---------------------------------------------------------------------------
 
 async function runAutomatic(env, cfg, chatId, preset, source, sourceName) {
@@ -502,7 +822,7 @@ async function runAutomatic(env, cfg, chatId, preset, source, sourceName) {
   await startJob(env, cfg, chatId, autoSession);
 }
 
-// يبدأ العملية فورًا: يرسل رسالة التقدم، يحفظ حالتها، ثم يطلق GitHub Actions.
+// يبدأ العملية فورًا: ينشئ كائن العملية (يرسل رسالة التقدم)، ثم يطلق GitHub Actions.
 async function startJob(env, cfg, chatId, session) {
   if (!session.message_id && !session.url) {
     await releaseEpisode(env, chatId, session.reserved_episode);
@@ -511,34 +831,40 @@ async function startJob(env, cfg, chatId, session) {
     return;
   }
 
+  if (!env.JOBS) {
+    await releaseEpisode(env, chatId, session.reserved_episode);
+    await deleteSession(env, chatId);
+    await sendMessage(cfg.botToken, chatId, "⚠️ ربط JOBS (Durable Object) غير مضبوط في الـ Worker. أضفه ثم أعد المحاولة.");
+    return;
+  }
+
   const jobId = newJobId();
-  const sent = await sendMessageWithReturn(cfg.botToken, chatId, "⏳ جارٍ العمل...");
-  const meta = {
-    chat_id: chatId,
-    message_id: sent?.result?.message_id ?? null,
-    name: session.filename || "video",
-    status: "running",
-    last_text: "",
-    last_edit: 0,
-    last_stage: "",
-  };
-  await saveJob(env, jobId, meta);
+  const stub = jobStub(env, jobId);
+  const init = await stub.fetch("https://job/init", {
+    method: "POST",
+    body: JSON.stringify({ chat_id: chatId, name: session.filename || "video" }),
+  });
+  if (!init.ok) {
+    await releaseEpisode(env, chatId, session.reserved_episode);
+    await deleteSession(env, chatId);
+    await sendMessage(cfg.botToken, chatId, "⚠️ تعذر إنشاء متابعة العملية. أعد المحاولة.");
+    return;
+  }
   await env.SESSIONS.put(`lastjob:${chatId}`, jobId, { expirationTtl: JOB_TTL_SECONDS });
 
   const dispatched = await triggerGitHub(cfg, session, chatId, jobId);
   if (!dispatched) {
     await releaseEpisode(env, chatId, session.reserved_episode);
     await deleteSession(env, chatId);
-    meta.status = "failed";
-    await saveJob(env, jobId, meta);
-    if (meta.message_id) {
-      await editMessage(cfg.botToken, chatId, meta.message_id, "❌ فشل إرسال المهمة إلى GitHub. تحقق من رمز GitHub ثم أعد المحاولة.");
-    }
+    await stub.fetch("https://job/report", {
+      method: "POST",
+      body: JSON.stringify({ kind: "failed", percent: 0 }),
+    });
+    await sendMessage(cfg.botToken, chatId, "❌ فشل إرسال المهمة إلى GitHub. تحقق من رمز GitHub ثم أعد المحاولة.");
     return;
   }
 
   await deleteSession(env, chatId);
-  await updateJob(env, jobId, meta, true);
 }
 
 async function triggerGitHub(cfg, session, chatId, jobId) {
@@ -605,179 +931,18 @@ function newJobId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ---------------------------------------------------------------------------
-// استقبال التقدم من GitHub Actions
-// ---------------------------------------------------------------------------
-
-async function handleProgress(request, env) {
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return new Response("Bad request", { status: 400 });
-  }
-
-  const jobId = String(body.job_id || "");
-  if (!/^[a-f0-9]{10}$/.test(jobId)) {
-    return new Response("Bad job", { status: 400 });
-  }
-
-  const meta = await getJob(env, jobId);
-  if (!meta) {
-    return new Response("Unknown job", { status: 404 });
-  }
-
-  const kind = String(body.kind || "");
-  const percent = clampPercent(body.percent);
-  let force = false;
-
-  if (kind === "split") {
-    const total = Number.parseInt(body.total, 10);
-    if (total > 0) {
-      await env.SESSIONS.put(`job:${jobId}:total`, String(total), { expirationTtl: JOB_TTL_SECONDS });
-    }
-  } else if (kind === "download") {
-    await putNumber(env, `job:${jobId}:dl`, percent);
-    force = percent >= 100;
-  } else if (kind === "encode") {
-    const chunk = String(body.chunk ?? "0").replace(/[^0-9]/g, "") || "0";
-    const key = `job:${jobId}:c:${chunk}`;
-    const previous = Number(await env.SESSIONS.get(key)) || 0;
-    const next = Math.max(previous, percent);
-    await env.SESSIONS.put(key, String(next), { expirationTtl: JOB_TTL_SECONDS });
-    force = next >= 100 && previous < 100;
-  } else if (kind === "upload") {
-    await putNumber(env, `job:${jobId}:up`, percent);
-    force = percent >= 100;
-  } else if (kind === "failed") {
-    meta.status = "failed";
-    force = true;
-  } else {
-    return new Response("Unknown kind", { status: 400 });
-  }
-
-  await updateJob(env, jobId, meta, force);
-  return ok();
-}
-
-async function collectJobState(env, jobId) {
-  const [dl, up, total, list] = await Promise.all([
-    env.SESSIONS.get(`job:${jobId}:dl`),
-    env.SESSIONS.get(`job:${jobId}:up`),
-    env.SESSIONS.get(`job:${jobId}:total`),
-    env.SESSIONS.list({ prefix: `job:${jobId}:c:` }),
-  ]);
-  const values = await Promise.all(list.keys.map((k) => env.SESSIONS.get(k.name)));
-  return {
-    dl: Number(dl) || 0,
-    up: Number(up) || 0,
-    total: Number(total) || 0,
-    chunks: values.map((v) => Number(v) || 0),
-  };
-}
-
-function encodePercent(state) {
-  if (state.chunks.length === 0 && state.total === 0) return 0;
-  const sum = state.chunks.reduce((a, b) => a + b, 0);
-  const count = state.total || state.chunks.length || 1;
-  return Math.min(100, Math.round(sum / count));
-}
-
-function activeStage(state) {
-  const doneChunks = state.chunks.filter((c) => c >= 100).length;
-  const encodeDone = state.total > 0 && doneChunks >= state.total;
-  if (state.up > 0 || encodeDone) return "upload";
-  if (state.dl >= 100 || state.chunks.some((c) => c > 0)) return "encode";
-  return "download";
-}
-
-function renderProgress(state, active, meta) {
-  const finished = meta.status === "done" || state.up >= 100;
-  const titles = { download: "تحميل الملف", encode: "ضغط الملف", upload: "رفع الملف" };
-  const order = ["download", "encode", "upload"];
-  const percents = { download: state.dl, encode: encodePercent(state), upload: state.up };
-  const doneChunks = state.chunks.filter((c) => c >= 100).length;
-
-  const lines = ["📊 تقدم العملية", ""];
-  if (meta.name) lines.push(`📁 ${meta.name}`, "");
-
-  order.forEach((stage, i) => {
-    let status;
-    if (finished) status = "done";
-    else if (stage === active) status = "active";
-    else if (i < order.indexOf(active)) status = "done";
-    else status = "pending";
-
-    const icon = status === "done" ? "✅" : status === "active" ? "🔄" : "⏳";
-    lines.push(`${icon} ${i + 1}/3 ${titles[stage]}`);
-
-    if (status === "active") {
-      const pct = percents[stage];
-      lines.push(`${progressBar(pct)} ${pct}%`);
-      if (stage === "encode" && state.total > 0) {
-        lines.push(`🧩 ${doneChunks}/${state.total} جزء`);
-      }
-    }
-  });
-
-  if (meta.status === "failed") lines.push("", "❌ فشلت العملية");
-  else if (meta.status === "cancelled") lines.push("", "🚫 تم إلغاء العملية");
-  else if (finished) lines.push("", "✅ تم إرسال الملف");
-
-  return lines.join("\n");
-}
-
-function progressBar(percent) {
-  const filled = Math.round((percent / 100) * BAR_LENGTH);
-  return "█".repeat(filled) + "░".repeat(BAR_LENGTH - filled);
-}
-
-// يعيد رسم رسالة التقدم. التعديل محدود بحد أدنى 5 ثوانٍ، إلا عند تغيّر المرحلة أو الاكتمال أو الفشل.
-async function updateJob(env, jobId, meta, force = false) {
-  const state = await collectJobState(env, jobId);
-  const active = activeStage(state);
-  const text = renderProgress(state, active, meta);
-
-  if (text === meta.last_text) return;
-
-  const now = Date.now();
-  const stageChanged = active !== meta.last_stage;
-  if (!force && !stageChanged && now - (meta.last_edit || 0) < EDIT_INTERVAL_MS) return;
-
-  let delivered = false;
-  if (meta.message_id) {
-    const res = await sendTelegram(env.BOT_TOKEN, "editMessageText", {
-      chat_id: meta.chat_id,
-      message_id: meta.message_id,
-      text,
-    });
-    delivered = Boolean(res && res.ok);
-  }
-  if (!delivered) {
-    // الرسالة محذوفة أو تعذر تعديلها: نرسل رسالة جديدة ونتابع عليها.
-    const sent = await sendMessageWithReturn(env.BOT_TOKEN, meta.chat_id, text);
-    meta.message_id = sent?.result?.message_id ?? meta.message_id;
-  }
-
-  meta.last_text = text;
-  meta.last_edit = now;
-  meta.last_stage = active;
-  await saveJob(env, jobId, meta);
-}
-
-// ---------------------------------------------------------------------------
 // /cancel_job — إلغاء آخر عملية جارية عبر GitHub API
-// ---------------------------------------------------------------------------
-
 async function cancelLastJob(env, cfg, chatId) {
   const jobId = await env.SESSIONS.get(`lastjob:${chatId}`);
-  if (!jobId) {
+  if (!jobId || !env.JOBS) {
     await sendMessage(cfg.botToken, chatId, "لا توجد عملية سابقة لإلغائها.");
     return;
   }
 
-  const meta = await getJob(env, jobId);
-  if (!meta || meta.status !== "running") {
+  const stub = jobStub(env, jobId);
+  const statusResponse = await stub.fetch("https://job/status");
+  const status = statusResponse.ok ? (await statusResponse.json()).status : null;
+  if (status !== "running") {
     await sendMessage(cfg.botToken, chatId, "آخر عملية لم تعد جارية.");
     return;
   }
@@ -797,9 +962,7 @@ async function cancelLastJob(env, cfg, chatId) {
     return;
   }
 
-  meta.status = "cancelled";
-  await saveJob(env, jobId, meta);
-  await updateJob(env, jobId, meta, true);
+  await stub.fetch("https://job/cancel", { method: "POST", body: "{}" });
 }
 
 async function findRunByJobId(cfg, jobId) {
@@ -1070,17 +1233,19 @@ function encodeMethodPrompt(codec, method) {
   return "أرسل معدل البت المستهدف، مثل 250k أو 1000k:";
 }
 
-function clampPercent(value) {
-  const n = Math.round(Number(value) || 0);
-  return Math.max(0, Math.min(100, n));
-}
-
 // ---------------------------------------------------------------------------
-// الجلسات والإعدادات والمهام (KV)
+// الجلسات والإعدادات (KV)
 // ---------------------------------------------------------------------------
 
 function ok() {
   return new Response("OK", { status: 200 });
+}
+
+function jsonResponse(value) {
+  return new Response(JSON.stringify(value), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 async function getSession(env, chatId) {
@@ -1105,19 +1270,6 @@ async function getPreset(env, chatId) {
 
 async function setPreset(env, chatId, preset) {
   await env.SESSIONS.put(`preset:${chatId}`, JSON.stringify(preset));
-}
-
-async function getJob(env, jobId) {
-  const raw = await env.SESSIONS.get(`job:${jobId}:meta`);
-  return raw ? JSON.parse(raw) : null;
-}
-
-async function saveJob(env, jobId, meta) {
-  await env.SESSIONS.put(`job:${jobId}:meta`, JSON.stringify(meta), { expirationTtl: JOB_TTL_SECONDS });
-}
-
-async function putNumber(env, key, value) {
-  await env.SESSIONS.put(key, String(value), { expirationTtl: JOB_TTL_SECONDS });
 }
 
 async function continueAfterResolution(env, cfg, chatId, session) {
@@ -1244,8 +1396,9 @@ async function sendTelegram(botToken, method, body) {
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    console.error(`Telegram ${method} failed:`, response.status, await response.text());
-    return { ok: false };
+    const detail = await response.text();
+    console.error(`Telegram ${method} failed:`, response.status, detail);
+    return { ok: false, status: response.status, description: detail };
   }
   return response.json();
 }
@@ -1254,12 +1407,6 @@ async function sendMessage(botToken, chatId, text, keyboard = null) {
   const body = { chat_id: chatId, text };
   if (keyboard) body.reply_markup = keyboard;
   await sendTelegram(botToken, "sendMessage", body);
-}
-
-async function sendMessageWithReturn(botToken, chatId, text, keyboard = null) {
-  const body = { chat_id: chatId, text };
-  if (keyboard) body.reply_markup = keyboard;
-  return await sendTelegram(botToken, "sendMessage", body);
 }
 
 async function editMessage(botToken, chatId, messageId, text, keyboard = null) {
