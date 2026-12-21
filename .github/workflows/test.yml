@@ -1,204 +1,112 @@
-name: TG Reproduce 5.51 (3 runs + TCP check)
+import asyncio, os, random, subprocess, time
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telethon.tl.functions.upload import SaveBigFilePartRequest
+from telethon.tl.types import InputFileBig
 
-on:
-  workflow_dispatch:
-    inputs:
-      url:
-        required: true
-        type: string
+TEST_SIZE_MB = int(os.environ.get("TEST_SIZE_MB", "50"))
 
-env:
-  TG_API_ID: ${{ secrets.TG_API_ID }}
-  TG_API_HASH: ${{ secrets.TG_API_HASH }}
-  TG_SESSION: ${{ secrets.TG_SESSION }}
-  TG_URL: ${{ inputs.url }}
+async def upload_manual(client, path, workers, part_size_kb=512):
+    size = os.path.getsize(path)
+    part_size = part_size_kb * 1024
+    parts_total = (size + part_size - 1) // part_size
+    file_id = random.getrandbits(63)
+    sem = asyncio.Semaphore(workers)
+    with open(path, "rb") as f:
+        content = f.read()
+    async def part(idx):
+        s = idx * part_size
+        e = min(s + part_size, size)
+        async with sem:
+            await client(SaveBigFilePartRequest(
+                file_id=file_id, file_part=idx,
+                file_total_parts=parts_total, bytes=content[s:e],
+            ))
+    await asyncio.gather(*[part(i) for i in range(parts_total)])
+    return InputFileBig(id=file_id, parts=parts_total, name=os.path.basename(path))
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+async def main():
+    r = subprocess.run(["sysctl", "net.ipv4.tcp_congestion_control"],
+                       capture_output=True, text=True)
+    print("TCP:", r.stdout.strip())
 
-      - name: Install deps
-        run: |
-          pip install --upgrade pip
-          pip install telethon cryptg
+    client = TelegramClient(
+        StringSession(os.environ["TG_SESSION"].strip()),
+        int(os.environ["TG_API_ID"]),
+        os.environ["TG_API_HASH"],
+    )
+    await client.connect()
+    me = await client.get_me()
+    print(f"Logged in: {me.first_name} (id={me.id})")
+    print(f"Session DC: {client.session.dc_id}")
 
-      - name: Enable BBR (explicit)
-        run: |
-          echo "=========================================="
-          echo "  BBR SETUP"
-          echo "=========================================="
-          echo "BEFORE:"
-          sysctl net.ipv4.tcp_congestion_control
-          echo ""
+    channel = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
+    print(f"Channel: {channel.title} (id={channel.id})")
 
-          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
-          sudo sysctl -w net.core.rmem_max=33554432
-          sudo sysctl -w net.core.wmem_max=33554432
-          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
-          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
-          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
+    test_file = f"test_{TEST_SIZE_MB}mb.bin"
+    with open(test_file, "wb") as f:
+        f.write(os.urandom(TEST_SIZE_MB * 1024 * 1024))
+    size = os.path.getsize(test_file)
+    print(f"Test file: {size} bytes ({size/1048576:.1f} MB)\n")
 
-          echo ""
-          echo "AFTER:"
-          sysctl net.ipv4.tcp_congestion_control
-          sysctl net.ipv4.tcp_rmem
-          sysctl net.ipv4.tcp_wmem
-          echo ""
-          echo "---"
-          echo "If AFTER is not 'bbr', BBR is NOT supported on this runner"
+    results = []
 
-      - name: 3 runs with TCP check
-        run: |
-          python - <<'EOF'
-          import asyncio, os, re, time, subprocess
-          from telethon import TelegramClient
-          from telethon.sessions import StringSession
+    async def run(name, coro):
+        t0 = time.perf_counter()
+        try:
+            await coro
+            dur = time.perf_counter() - t0
+            speed = size / dur / 1048576
+            print(f"  [{name}]  {speed:6.2f} MB/s  ({dur:6.2f}s)", flush=True)
+            results.append((name, speed, dur, "ok"))
+        except Exception as e:
+            print(f"  [{name}]  FAILED: {type(e).__name__}: {e}", flush=True)
+            results.append((name, 0, 0, f"err-{type(e).__name__}"))
+        await asyncio.sleep(3)
 
-          # ===== TCP CHECK from inside Python =====
-          r = subprocess.run(
-              ["sysctl", "net.ipv4.tcp_congestion_control"],
-              capture_output=True, text=True
-          )
-          tcp_cc = r.stdout.strip()
-          print("==========================================")
-          print("  TCP CHECK (from python)")
-          print("==========================================")
-          print(tcp_cc)
-          if "bbr" in tcp_cc:
-              print(">>> BBR CONFIRMED ENABLED")
-          else:
-              print(">>> WARNING: BBR NOT ENABLED - results will be slow")
-          print()
+    print("=== send_file 512KB ===")
+    await run("send_p512", client.send_file(channel, test_file, part_size_kb=512))
 
-          # ===== Parse URL =====
-          URL = os.environ["TG_URL"].strip()
-          m = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)", URL)
-          if not m:
-              print("ERROR: bad URL")
-              raise SystemExit(1)
-          chat_part, msg_id = m.group(1), int(m.group(2))
-          chat = int("-100" + chat_part) if URL.startswith("https://t.me/c/") else chat_part
+    print("=== send_file 256KB ===")
+    await run("send_p256", client.send_file(channel, test_file, part_size_kb=256))
 
-          # ===== Winner config =====
-          WORKERS = 6
-          CHUNK = 256 * 1024  # 256 KB
+    print("=== send_file 128KB ===")
+    await run("send_p128", client.send_file(channel, test_file, part_size_kb=128))
 
-          async def download_parallel(client, document, out_path):
-              """
-              EXACT winner code:
-              - no break in iter_download
-              - offset += stride after each yielded chunk
-              """
-              size = document.size
-              with open(out_path, "wb") as f:
-                  f.truncate(size)
-              fd = os.open(out_path, os.O_WRONLY)
-              stride = CHUNK * WORKERS
+    print("=== manual w2 + send ===")
+    async def m_w2():
+        fid = await upload_manual(client, test_file, 2)
+        return await client.send_file(channel, fid)
+    await run("manual_w2", m_w2())
 
-              async def worker(start_offset):
-                  offset = start_offset
-                  while offset < size:
-                      async for chunk in client.iter_download(
-                          document,
-                          offset=offset,
-                          limit=CHUNK,
-                          request_size=CHUNK,
-                          stride=stride,
-                      ):
-                          os.pwrite(fd, chunk, offset)
-                          offset += stride
+    print("=== manual w4 + send ===")
+    async def m_w4():
+        fid = await upload_manual(client, test_file, 4)
+        return await client.send_file(channel, fid)
+    await run("manual_w4", m_w4())
 
-              await asyncio.gather(*[worker(i * CHUNK) for i in range(WORKERS)])
-              os.close(fd)
+    print("=== manual w6 + send ===")
+    async def m_w6():
+        fid = await upload_manual(client, test_file, 6)
+        return await client.send_file(channel, fid)
+    await run("manual_w6", m_w6())
 
-          async def main():
-              client = TelegramClient(
-                  StringSession(os.environ["TG_SESSION"].strip()),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"],
-              )
-              await client.connect()
-              if not await client.is_user_authorized():
-                  print("ERROR: session not authorized")
-                  return
+    print("=== manual w8 + send ===")
+    async def m_w8():
+        fid = await upload_manual(client, test_file, 8)
+        return await client.send_file(channel, fid)
+    await run("manual_w8", m_w8())
 
-              me = await client.get_me()
-              print(f"logged in: {me.first_name} (id={me.id})")
+    print("\n" + "=" * 60)
+    print("  RESULTS")
+    print("=" * 60)
+    for name, speed, dur, status in results:
+        print(f"  {name:<14} {speed:6.2f} MB/s   {dur:6.2f}s   {status}")
+    ok = [r for r in results if r[3] == "ok"]
+    if ok:
+        best = max(ok, key=lambda r: r[1])
+        print(f"\n  >>> BEST: {best[0]} = {best[1]:.2f} MB/s")
 
-              msg = await client.get_messages(chat, ids=msg_id)
-              if not msg or not msg.document:
-                  print("ERROR: no document")
-                  return
+    await client.disconnect()
 
-              doc = msg.document
-              print()
-              print("=== FILE INFO ===")
-              print(f"dc_id       = {doc.dc_id}")
-              print(f"session_dc  = {client.session.dc_id}")
-              print(f"relay?      = {'YES' if doc.dc_id != client.session.dc_id else 'NO'}")
-              print(f"size        = {doc.size} bytes ({doc.size/1048576:.2f} MB)")
-              print(f"workers     = {WORKERS}")
-              print(f"chunk       = {CHUNK} bytes ({CHUNK//1024} KB)")
-              print()
-
-              results = []
-              for run in range(1, 4):
-                  out = f"downloads/run{run}.mp4"
-                  os.makedirs("downloads", exist_ok=True)
-                  print(f">>> RUN {run} starting...")
-                  t0 = time.time()
-                  try:
-                      await download_parallel(client, doc, out)
-                      dur = time.time() - t0
-                      actual = os.path.getsize(out)
-                      speed = actual / dur / 1048576
-                      print(f"    RUN {run}: {speed:.2f} MB/s ({dur:.2f}s, {actual/1048576:.1f} MB)")
-                      results.append((run, speed, dur, "ok"))
-                  except Exception as e:
-                      import traceback
-                      print(f"    RUN {run}: FAILED ({type(e).__name__}: {e})")
-                      traceback.print_exc()
-                      results.append((run, 0, 0, f"err-{type(e).__name__}"))
-                  try:
-                      os.remove(out)
-                  except:
-                      pass
-                  if run < 3:
-                      print("    cooling down 10s...")
-                      await asyncio.sleep(10)
-
-              print()
-              print("==========================================")
-              print("  SUMMARY (3 runs, same config)")
-              print("==========================================")
-              ok = [r for r in results if r[3] == "ok"]
-              for run, speed, dur, status in results:
-                  print(f"  run {run}: {speed:6.2f} MB/s   {status}")
-              if ok:
-                  speeds = [r[1] for r in ok]
-                  print()
-                  print(f"  min: {min(speeds):.2f} MB/s")
-                  print(f"  max: {max(speeds):.2f} MB/s")
-                  print(f"  avg: {sum(speeds)/len(speeds):.2f} MB/s")
-                  print()
-                  print("  Compare:")
-                  print("    previous winner: 5.51 MB/s")
-                  print("    previous NOT reproduced: 2.53 MB/s")
-                  print()
-                  avg = sum(speeds) / len(speeds)
-                  if avg >= 4.5:
-                      print(f"  >>> REPRODUCED (avg {avg:.2f}). Winner config is real.")
-                  elif avg >= 3.0:
-                      print(f"  >>> PARTIAL (avg {avg:.2f}). Network variance.")
-                  else:
-                      print(f"  >>> NOT REPRODUCED (avg {avg:.2f}).")
-                      print("  >>> Check: BBR enabled? throttling? different time of day?")
-
-              await client.disconnect()
-
-          asyncio.run(main())
-          EOF
+asyncio.run(main())
