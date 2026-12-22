@@ -65,6 +65,7 @@ on:
 
 concurrency:
   group: video-compression-${{ github.event.inputs.chat_id }}
+  queue: max
   cancel-in-progress: false
 
 permissions:
@@ -418,6 +419,12 @@ jobs:
               peer,msgid=(int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)) if MID_ENV else link_target(URL)
               if peer is None: raise RuntimeError('رابط رسالة تيليجرام غير صالح')
               msg=await client.get_messages(peer,ids=msgid)
+              if (msg is None or getattr(msg,'document',None) is None) and MID_ENV and os.getenv('BOT_TOKEN'):
+                  print('[tg] حساب الجلسة لا يرى ملفًا بهذا المعرّف، أجرّب حساب البوت', flush=True)
+                  await client.disconnect()
+                  client=TelegramClient(StringSession(), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'], request_retries=2, connection_retries=2)
+                  await client.start(bot_token=os.environ['BOT_TOKEN'])
+                  msg=await client.get_messages(int(os.environ['SOURCE_CHAT_ID']), ids=int(MID_ENV))
               supported=bool(msg and any(getattr(msg,k,None) for k in ('video','audio','voice','video_note','animation')))
               doc=getattr(msg,'document',None) if msg else None
               if doc:
