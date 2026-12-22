@@ -141,8 +141,9 @@ jobs:
             for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
             [ "${#missing[@]}" -eq 0 ] && return 0
             local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            local limits=(300 420 600)  # مهلة التثبيت لكل محاولة: 5 ثم 7 ثم 10 دقائق
             for attempt in 1 2 3; do
-              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              if timeout 120 sudo apt-get "${opts[@]}" update -qq && timeout "${limits[$((attempt-1))]}" sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
               echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
             done
             return 1
@@ -220,8 +221,9 @@ jobs:
             for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
             [ "${#missing[@]}" -eq 0 ] && return 0
             local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            local limits=(300 420 600)  # مهلة التثبيت لكل محاولة: 5 ثم 7 ثم 10 دقائق
             for attempt in 1 2 3; do
-              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              if timeout 120 sudo apt-get "${opts[@]}" update -qq && timeout "${limits[$((attempt-1))]}" sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
               echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
             done
             return 1
@@ -1007,8 +1009,9 @@ jobs:
             for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
             [ "${#missing[@]}" -eq 0 ] && return 0
             local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            local limits=(300 420 600)  # مهلة التثبيت لكل محاولة: 5 ثم 7 ثم 10 دقائق
             for attempt in 1 2 3; do
-              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              if timeout 120 sudo apt-get "${opts[@]}" update -qq && timeout "${limits[$((attempt-1))]}" sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
               echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
             done
             return 1
@@ -1163,8 +1166,9 @@ jobs:
             for pkg in "$@"; do dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg"); done
             [ "${#missing[@]}" -eq 0 ] && return 0
             local opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=30)
+            local limits=(300 420 600)  # مهلة التثبيت لكل محاولة: 5 ثم 7 ثم 10 دقائق
             for attempt in 1 2 3; do
-              if timeout 60 sudo apt-get "${opts[@]}" update -qq && timeout 180 sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
+              if timeout 120 sudo apt-get "${opts[@]}" update -qq && timeout "${limits[$((attempt-1))]}" sudo apt-get "${opts[@]}" install -y "${missing[@]}"; then return 0; fi
               echo "apt: المحاولة $attempt فشلت، أعيد المحاولة..." >&2; sleep 3
             done
             return 1
