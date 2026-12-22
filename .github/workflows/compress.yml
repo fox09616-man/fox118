@@ -209,6 +209,7 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           SOURCE_CHAT_ID: ${{ github.event.inputs.chat_id }}
           MESSAGE_ID: ${{ github.event.inputs.message_id }}
           VIDEO_URL: ${{ github.event.inputs.url }}
@@ -365,6 +366,17 @@ jobs:
               if ctype.startswith(('video/','audio/')) or ctype in ('application/octet-stream','binary/octet-stream','application/zip','application/x-tar','application/x-7z-compressed','application/vnd.rar') or signatures or binary_sample or known_media:
                   return 'direct',headers,final
               return 'html',headers,final
+          def supported_site(url):
+              # موقع مدعوم = yt-dlp يعرف له مستخرجًا خاصًا (ليس Generic). الصفحات الأخرى تمر على المسار العام.
+              import yt_dlp
+              try:
+                  with yt_dlp.YoutubeDL({'quiet':True,'no_warnings':True,'skip_download':True,'noplaylist':True}) as y:
+                      info=y.extract_info(url,download=False)
+                  key=(info or {}).get('extractor_key') or ''
+                  return bool(key) and key.lower()!='generic'
+              except Exception as e:
+                  print(f'[route] تعذر فحص الموقع ({type(e).__name__}); المسار العام',flush=True)
+                  return False
           def yt_download(url, dest='raw_input.mp4'):
               import yt_dlp
               last=[0.0]
@@ -413,20 +425,23 @@ jobs:
                   if len(parts)<2 or not parts[-1].isdigit(): return None,None
                   if parts[0]=='c' and len(parts)>=3 and parts[1].isdigit(): return PeerChannel(int(parts[1])),int(parts[-1])
                   return parts[0],int(parts[-1])
-              client=TelegramClient(StringSession(os.getenv('TG_SESSION','')),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
-              await client.connect()
-              if not await client.is_user_authorized(): raise RuntimeError('جلسة تيليجرام غير مصرح بها')
-              try: await client.get_dialogs(limit=100)
-              except Exception: pass
-              peer,msgid=(int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)) if MID_ENV else link_target(URL)
+              if MID_ENV:
+                  # ملف أُرسل إلى البوت: البوت هو صاحب الرسالة ويقرأها بمعرّفها مباشرة.
+                  print('[tg] route: bot (uploaded message)', flush=True)
+                  client=TelegramClient(StringSession(),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
+                  await client.start(bot_token=os.environ['BOT_TOKEN'])
+                  peer,msgid=int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)
+              else:
+                  # رابط t.me: حساب المستخدم يرى الدردشات التي ينتمي إليها.
+                  print('[tg] route: session (t.me link)', flush=True)
+                  client=TelegramClient(StringSession(os.getenv('TG_SESSION','')),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
+                  await client.connect()
+                  if not await client.is_user_authorized(): raise RuntimeError('جلسة تيليجرام غير مصرح بها')
+                  try: await client.get_dialogs(limit=100)
+                  except Exception: pass
+                  peer,msgid=link_target(URL)
               if peer is None: raise RuntimeError('رابط رسالة تيليجرام غير صالح')
               msg=await client.get_messages(peer,ids=msgid)
-              if (msg is None or getattr(msg,'document',None) is None) and MID_ENV and os.getenv('BOT_TOKEN'):
-                  print('[tg] حساب الجلسة لا يرى ملفًا بهذا المعرّف، أجرّب حساب البوت', flush=True)
-                  await client.disconnect()
-                  client=TelegramClient(StringSession(), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'], request_retries=2, connection_retries=2)
-                  await client.start(bot_token=os.environ['BOT_TOKEN'])
-                  msg=await client.get_messages(int(os.environ['SOURCE_CHAT_ID']), ids=int(MID_ENV))
               supported=bool(msg and any(getattr(msg,k,None) for k in ('video','audio','voice','video_note','animation')))
               doc=getattr(msg,'document',None) if msg else None
               if doc:
@@ -462,8 +477,13 @@ jobs:
           if MID_ENV or (URL and TG_RE.match(URL)):
               venv=os.path.expanduser('~/.venvs/fetch')
               asyncio.run(telegram())
+          elif URL and supported_site(URL):
+              update('تنزيل من موقع مدعوم',True)
+              print('[route] supported site: yt-dlp extractor',flush=True)
+              if not yt_download(URL): raise RuntimeError('تعذر التنزيل من الموقع المدعوم')
           elif URL:
               update('فحص مصدر التنزيل',True)
+              print('[route] generic source: direct/stream/page',flush=True)
               kind,headers,final=probe(URL)
               total=int(headers.get('Content-Length','0') or 0)
               cr=headers.get('Content-Range',''); m=re.search(r'/([0-9]+)$',cr)
@@ -1317,6 +1337,14 @@ jobs:
           echo "final_file_name=${SAFE_NAME}.${EXT}" >> "$GITHUB_OUTPUT"
           echo "Display Name: ${SAFE_NAME}.${EXT}"
 
+      - name: تفعيل BBR قبل الرفع
+        run: |
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr || echo "BBR: تعذر الضبط"
+          sudo sysctl -w net.core.wmem_max=33554432 || true
+          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432" || true
+          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0 || true
+          echo "TCP congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+
       - name: رفع الناتج وإشعار المستخدم بالاسم الحقيقي
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -1337,9 +1365,33 @@ jobs:
           CAPTION=$(printf '📁 %s\n📐 %s\n⏱ %s\n🔊 %s' "$FINAL_FILE_NAME" "$ACTUAL_RES" "$DURATION_FMT" "$ACTUAL_ABR")
           export CAPTION
           "$HOME/.venvs/telegram/bin/python" <<'PYEOF'
-          import asyncio, json, os, sys, time, urllib.request
+          import asyncio, json, os, random, math, sys, time, urllib.request
           from telethon import TelegramClient
           from telethon.sessions import StringSession
+          from telethon.tl.functions.upload import SaveBigFilePartRequest
+          from telethon.tl.types import InputFileBig
+          PART=512*1024
+          async def parallel_upload(client, path, progress_cb, workers=4):
+              # رفع متوازٍ بأجزاء 512 KB على الاتصال نفسه بدل جزء تلو آخر.
+              size=os.path.getsize(path); total=max(1,math.ceil(size/PART))
+              file_id=random.randrange(-2**62,2**62); sent=[0]
+              fd=os.open(path,os.O_RDONLY); sem=asyncio.Semaphore(workers)
+              async def send(i):
+                  async with sem:
+                      data=os.pread(fd,PART,i*PART)
+                      for attempt in range(4):
+                          try:
+                              await client(SaveBigFilePartRequest(file_id,i,total,data))
+                              sent[0]+=len(data); progress_cb(sent[0],size); return
+                          except Exception as e:
+                              wait=getattr(e,'seconds',None)
+                              if attempt==3: raise
+                              await asyncio.sleep(wait if isinstance(wait,(int,float)) and wait>0 else 2*(attempt+1))
+              try:
+                  await asyncio.gather(*(send(i) for i in range(total)))
+              finally:
+                  os.close(fd)
+              return InputFileBig(file_id,total,os.path.basename(path))
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
           def report(kind, percent, speed=None):
               if not(PROGRESS_URL and JOB_ID): return
@@ -1367,7 +1419,13 @@ jobs:
                           print(f'[progress] رفع الملف: {percent}%',flush=True)
                           report('upload', percent, speed=speed)
                   report('upload', 0)
-                  await client.send_file(int(channel),path,caption=os.environ['CAPTION'],force_document=True,progress_callback=progress)
+                  try:
+                      f=await parallel_upload(client,path,progress)
+                      print('[upload] route: parallel (512KB parts)',flush=True)
+                  except Exception as pe:
+                      print(f'[upload] parallel failed ({type(pe).__name__}); fallback single stream',flush=True)
+                      f=path
+                  await client.send_file(int(channel),f,caption=os.environ['CAPTION'],force_document=True,progress_callback=progress)
                   report('upload', 100)
                   print('File upload completed')
                   return 0
