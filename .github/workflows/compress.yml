@@ -238,314 +238,379 @@ jobs:
           fi
           export PATH="$HOME/.venvs/fetch/bin:$PATH"
           cat > download_source.py <<'PY'
-          import asyncio, concurrent.futures, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+          import asyncio, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
           from pathlib import Path
-          sys.excepthook=lambda typ,val,tb: print('[download] failed: '+typ.__name__+': '+str(val),file=sys.stderr)
-          URL=os.getenv('VIDEO_URL','').strip(); MID_ENV=os.getenv('MESSAGE_ID','').strip(); TG_RE=re.compile(r'^https?://(t\.me|telegram\.me|telegram\.dog)/',re.I)
+
+          sys.excepthook=lambda typ,val,tb: print(f'[download] failed: {typ.__name__}: {val}',file=sys.stderr)
+
+          URL=os.getenv('VIDEO_URL','').strip()
+          MID_ENV=os.getenv('MESSAGE_ID','').strip()
           PROGRESS_URL=os.getenv('PROGRESS_URL',''); PROGRESS_TOKEN=os.getenv('PROGRESS_TOKEN',''); JOB_ID=os.getenv('JOB_ID','')
+          OUT=Path('raw_input.mp4')
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          TG_RE=re.compile(r'^https?://(t\.me|telegram\.me|telegram\.dog)/',re.I)
+          MEDIA_EXT_RE=re.compile(r'\.(mp4|mkv|avi|mov|webm|flv|ts|m4v|wmv|mpeg|mpg|3gp|m4a|mp3|aac|ogg|oga|opus|wav|flac|wma|amr|ac3|dts|mka|aiff|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso)$',re.I)
+          PARALLEL_MIN_BYTES=80*1024*1024
+          BACKOFF=[5,10,20,40]          # انتظار متزايد عند 429/503 وأخطاء الشبكة
+          CHUNK=1024*1024
+
+          MESSAGES={
+              'expired':'الرابط منتهٍ أو غير صحيح (404/410). أرسل رابطًا جديدًا.',
+              'denied':'الرابط مرفوض (401/403)، وقد يتطلب صلاحية.',
+              'busy':'المصدر مشغول أو يرفض الطلبات مؤقتًا، جرّب بعد دقائق.',
+              'network':'تعذر الاتصال بالمصدر بعد عدة محاولات.',
+              'unsupported':'لم يُعثر على ملف وسائط صالح في هذا المصدر.',
+          }
+
+          class SourceError(Exception):
+              def __init__(self,kind,detail=''):
+                  super().__init__(detail); self.kind=kind; self.detail=detail
+
+          # ---------------- التقدم ----------------
           last_edit=0.0
-          PARALLEL_MIN_BYTES=80*1024*1024  # أقل من هذا الحجم: اتصال واحد
-          def report(kind, percent, chunk=None, total=None, speed=None):
-              # يرسل النسبة إلى الـ Worker الذي يجمعها ويعدّل رسالة التقدم.
+          DL={'bytes':0,'t':None,'pb':0}
+          def report(kind,percent,speed=None):
               if not(PROGRESS_URL and JOB_ID): return
               body={'job_id':JOB_ID,'kind':kind,'percent':max(0,min(100,int(percent)))}
               if speed is not None: body['speed']=max(0,round(speed))
-              if chunk is not None: body['chunk']=str(chunk)
-              if total is not None: body['total']=int(total)
               req=urllib.request.Request(PROGRESS_URL,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','X-Progress-Token':PROGRESS_TOKEN},method='POST')
               try: urllib.request.urlopen(req,timeout=15).read()
-              except Exception as e: print(f'[progress] report failed: {str(getattr(e,"code",type(e).__name__))}',flush=True)
-          def update(text, force=False):
-              global last_edit
-              now=time.monotonic()
-              if not force and now-last_edit<5: return
-              last_edit=now
-              m=re.search(r'(\d{1,3})%',text)
-              pct=int(m.group(1)) if m else (100 if 'اكتمل' in text else 0)
-              speed=0.0
-              if DL['t'] is not None and now>DL['t']: speed=max(0.0,(DL['bytes']-DL['pb'])/(now-DL['t']))
-              DL['t']=now; DL['pb']=DL['bytes']
-              report('download', pct, speed=speed)
-              print('[progress] '+text.replace('\n',' '),flush=True)
-          DL={'bytes':0,'t':None,'pb':0}
+              except Exception as e: print(f'[progress] report failed: {getattr(e,"code",type(e).__name__)}',flush=True)
           def pct_text(done,total):
               DL['bytes']=done
               return f'{min(100,done*100//total)}% ({done}/{total} bytes)' if total else f'{done} bytes'
+          def update(text,force=False):
+              global last_edit
+              now=time.monotonic()
+              if not force and now-last_edit<5: return
+              speed=0.0
+              if DL['t'] is not None and now>DL['t']: speed=max(0.0,(DL['bytes']-DL['pb'])/(now-DL['t']))
+              DL['t']=now; DL['pb']=DL['bytes']; last_edit=now
+              m=re.search(r'(\d{1,3})%',text)
+              pct=int(m.group(1)) if m else (100 if 'اكتمل' in text else 0)
+              report('download',pct,speed=speed)
+              print('[progress] '+text.replace('\n',' '),flush=True)
+
+          # ---------------- HTTP مع إعادة محاولة مصنّفة ----------------
+          def http_open(url,headers=None,timeout=60):
+              h={'User-Agent':UA,'Accept':'*/*','Accept-Language':'en-US,en;q=0.9,ar;q=0.8'}
+              if headers: h.update(headers)
+              return urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=timeout)
+
+          def with_retry(fn,what):
+              last=None
+              for attempt in range(len(BACKOFF)+1):
+                  try:
+                      return fn()
+                  except SourceError as e:
+                      if e.kind not in ('busy','network'): raise
+                      last=e
+                  except urllib.error.HTTPError as e:
+                      if e.code in (404,410): raise SourceError('expired',f'HTTP {e.code}')
+                      if e.code in (401,403): raise SourceError('denied',f'HTTP {e.code}')
+                      if e.code in (429,500,502,503,504): last=SourceError('busy',f'HTTP {e.code}')
+                      else: raise SourceError('network',f'HTTP {e.code}')
+                  except (urllib.error.URLError,TimeoutError,ConnectionError,OSError) as e:
+                      last=SourceError('network',str(e)[:160])
+                  if attempt<len(BACKOFF):
+                      wait=BACKOFF[attempt]
+                      print(f'[retry] {what}: {last.kind} ({last.detail[:80]}) -> انتظار {wait}s',flush=True)
+                      time.sleep(wait)
+              raise last
+
+          # ---------------- تصنيف الرابط بطلب واحد (GET بدون Range) ----------------
+          def probe(url):
+              def go():
+                  r=http_open(url)
+                  try:
+                      sample=r.read(4096)
+                      return {'status':r.status,'final':r.geturl(),'headers':{k.lower():v for k,v in r.headers.items()},'sample':sample}
+                  finally:
+                      r.close()
+              return with_retry(go,'فحص الرابط')
+
+          def classify(info):
+              ctype=info['headers'].get('content-type','').lower()
+              path=urllib.parse.urlparse(info['final']).path.lower()
+              sample=info['sample']; head=sample.lstrip()[:200].lower()
+              if path.endswith(('.m3u8','.mpd')) or 'mpegurl' in ctype or 'dash+xml' in ctype or head.startswith(b'#extm3u'):
+                  return 'stream'
+              if ctype.startswith(('audio/','video/')) or 'octet-stream' in ctype or MEDIA_EXT_RE.search(path):
+                  return 'direct'
+              if sample[4:8]==b'ftyp' or sample.startswith((b'\x1aE\xdf\xa3',b'PK\x03\x04',b'ID3',b'OggS',b'RIFF',b'fLaC')):
+                  return 'direct'
+              if 'html' in ctype or head.startswith((b'<!doctype',b'<html')):
+                  return 'page'
+              return 'direct'
+
+          # ---------------- تحميل مباشر ----------------
           def pick_connections(total):
               mb=total/1048576
               if mb>500: return 16
               if mb>200: return 8
               if mb>80: return 4
               return 1
-          def download_direct(url,total):
-              dest=Path('raw_input.mp4'); done=[0]; lock=threading.Lock()
-              ranges=[]
-              if total and total>0 and os.getenv('RANGE_CAPABLE')=='yes':
-                  n=min(pick_connections(total),total); step=(total+n-1)//n
-                  ranges=[(i*step,min(total-1,(i+1)*step-1),i) for i in range(n) if i*step<total]
-              if len(ranges)>1 and hasattr(os,'pwrite'):
-                  fd=os.open(dest,os.O_CREAT|os.O_RDWR|os.O_TRUNC,0o600)
-                  os.ftruncate(fd,total)
-                  def worker(a,b,index):
-                      expected=b-a+1
-                      for attempt in range(3):
-                          position=a; received=0
-                          req=urllib.request.Request(url,headers={'Range':f'bytes={a}-{b}','User-Agent':'Mozilla/5.0'})
-                          try:
-                              with urllib.request.urlopen(req,timeout=90) as r:
-                                  if r.status!=206: raise RuntimeError('range unsupported')
-                                  cr=r.headers.get('Content-Range','')
-                                  match=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+|\*)',cr,re.I)
-                                  if not match or int(match.group(1))!=a or int(match.group(2))!=b or (match.group(3)!='*' and int(match.group(3))!=total):
-                                      raise RuntimeError('server returned an unexpected Content-Range')
-                                  while True:
-                                      block=r.read(1024*1024)
-                                      if not block: break
-                                      os.pwrite(fd,block,position); position+=len(block); received+=len(block)
-                                      with lock: done[0]+=len(block)
-                              if received==expected: return
-                              raise RuntimeError('short range segment')
-                          except Exception:
-                              if received:
-                                  with lock: done[0]-=received
-                              if attempt==2: raise
-                              time.sleep(attempt+1)
-                  try:
-                      with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,len(ranges))) as pool:
-                          fs=[pool.submit(worker,*r) for r in ranges]
-                          while any(not f.done() for f in fs):
-                              time.sleep(1); update('تنزيل مباشر: '+pct_text(done[0],total))
-                          for f in fs: f.result()
-                      os.close(fd); fd=-1
-                      if dest.stat().st_size!=total: raise RuntimeError('download size mismatch')
-                      update('اكتمل التنزيل المباشر: 100%',True); return
-                  except Exception as e:
-                      if fd>=0: os.close(fd)
-                      dest.unlink(missing_ok=True)
-                      print(f'[download] ranged transfer unavailable ({type(e).__name__}); falling back to one connection')
-              for attempt in range(3):
-                  try:
-                      req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'})
-                      with urllib.request.urlopen(req,timeout=90) as r, dest.open('wb') as out:
-                          total=int(r.headers.get('Content-Length','0') or 0) or total
+
+          def parallel_ranged(url,total,n):
+              step=(total+n-1)//n
+              ranges=[(i*step,min(total-1,(i+1)*step-1)) for i in range(n) if i*step<total]
+              fd=os.open(OUT,os.O_CREAT|os.O_RDWR|os.O_TRUNC,0o600); os.ftruncate(fd,total)
+              done=[0]; lock=threading.Lock()
+              def part(a,b):
+                  def go():
+                      wrote=0
+                      r=http_open(url,{'Range':f'bytes={a}-{b}'},timeout=90)
+                      try:
+                          if r.status!=206: raise SourceError('network','المصدر لم يرجع جزءًا 206')
+                          pos=a
                           while True:
-                              data=r.read(1024*1024)
-                              if not data: break
-                              out.write(data); done[0]+=len(data); update('تنزيل مباشر: '+pct_text(done[0],total))
-                      if total and dest.stat().st_size!=total: raise RuntimeError('single-stream size mismatch')
+                              blk=r.read(CHUNK)
+                              if not blk: break
+                              os.pwrite(fd,blk,pos); pos+=len(blk); wrote+=len(blk)
+                              with lock: done[0]+=len(blk); DL['bytes']=done[0]
+                          if pos!=b+1: raise SourceError('network','جزء قصير')
+                      except BaseException:
+                          with lock: done[0]-=wrote; DL['bytes']=done[0]
+                          raise
+                      finally:
+                          r.close()
+                  return with_retry(go,f'جزء {a}-{b}')
+              try:
+                  with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                      futs=[pool.submit(part,a,b) for a,b in ranges]
+                      while not all(f.done() for f in futs):
+                          time.sleep(1); update('تنزيل مباشر: '+pct_text(done[0],total))
+                      for f in futs: f.result()
+              finally:
+                  os.close(fd)
+              if OUT.stat().st_size!=total: raise SourceError('network','حجم غير مطابق بعد التنزيل المتوازي')
+
+          def resumable_stream(url,total):
+              # اتصال واحد؛ إن انقطع يُكمل من حيث توقف إن دعم المصدر الاستئناف، وإلا يبدأ من جديد.
+              got=0; drops=0
+              with OUT.open('wb') as f:
+                  while True:
+                      def open_at(start=got):
+                          return http_open(url,{'Range':f'bytes={start}-'} if start>0 else None,timeout=90)
+                      r=with_retry(open_at,'فتح التنزيل')
+                      if got>0 and r.status!=206:
+                          r.close(); f.seek(0); f.truncate(0); got=0
+                          print('[route] المصدر لا يدعم الاستئناف، أبدأ من جديد',flush=True)
+                          continue
+                      try:
+                          while True:
+                              blk=r.read(CHUNK)
+                              if not blk: break
+                              f.write(blk); got+=len(blk); DL['bytes']=got
+                              update('تنزيل مباشر: '+pct_text(got,total or got))
+                          r.close()
+                          break
+                      except (OSError,TimeoutError,urllib.error.URLError):
+                          r.close(); drops+=1
+                          if drops>len(BACKOFF): raise SourceError('network','انقطع التنزيل مرارًا')
+                          print(f'[retry] انقطاع عند {got} بايت، أكمل بعد {BACKOFF[drops-1]}s',flush=True)
+                          time.sleep(BACKOFF[drops-1])
+              if total and got!=total: raise SourceError('network',f'حجم ناقص: {got}/{total}')
+
+          def download_direct(info):
+              h=info['headers']; final=info['final']
+              total=int(h.get('content-length','0') or 0)
+              ranged=h.get('accept-ranges','').lower()=='bytes' and total>0
+              n=pick_connections(total) if total else 1
+              update('بدء التنزيل المباشر',True)
+              if ranged and total>=PARALLEL_MIN_BYTES and n>1:
+                  print(f'[route] direct: parallel {n} connections',flush=True)
+                  try:
+                      parallel_ranged(final,total,n)
                       update('اكتمل التنزيل المباشر: 100%',True); return
-                  except Exception:
-                      dest.unlink(missing_ok=True); done[0]=0
-                      if attempt==2: raise
-                      time.sleep(attempt+1)
-          def probe(url):
-              headers={}; sample=b''; final=url
+                  except SourceError as e:
+                      print(f'[route] التنزيل المتوازي فشل ({e.kind})، أنتقل إلى الاتصال الواحد',flush=True)
+                      OUT.unlink(missing_ok=True)
+              print('[route] direct: single connection (resumable)',flush=True)
+              resumable_stream(final,total)
+              update('اكتمل التنزيل المباشر: 100%',True)
+
+          # ---------------- بث وصفحات ومواقع مدعومة ----------------
+          def yt_download(url):
               try:
-                  req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'},method='HEAD')
-                  with urllib.request.urlopen(req,timeout=20) as r: headers=dict(r.headers); final=r.geturl()
-              except Exception: pass
-              head_length=headers.get('Content-Length','')
-              try:
-                  req=urllib.request.Request(final,headers={'User-Agent':'Mozilla/5.0','Range':'bytes=0-2047'})
-                  with urllib.request.urlopen(req,timeout=25) as r:
-                      sample=r.read(2048); rh=dict(r.headers); final=r.geturl()
-                      if rh.get('Content-Range'):
-                          headers.update(rh); headers['X-Probe-Range']='yes'
-                      else:
-                          headers.update(rh); headers['X-Probe-Range']='no'
-                          if head_length: headers['Content-Length']=head_length
-              except Exception: headers['X-Probe-Range']='no'
-              ctype=headers.get('Content-Type','').lower(); text=sample.lstrip().lower()
-              if 'mpegurl' in ctype or '.m3u8' in urllib.parse.urlparse(final).path.lower() or text.startswith(b'#extm3u'): return 'stream',headers,final
-              if 'dash+xml' in ctype or '.mpd' in urllib.parse.urlparse(final).path.lower() or (text.startswith(b'<?xml') and b'<mpd' in text): return 'stream',headers,final
-              if ctype.startswith('text/') or 'html' in ctype or 'json' in ctype or 'xml' in ctype or text.startswith((b'<!doctype html',b'<html',b'{')): return 'html',headers,final
-              path=urllib.parse.urlparse(final).path.lower()
-              signatures=(sample.startswith((b'\x1aE\xdf\xa3',b'PK\x03\x04',b'RIFF',b'ID3',b'OggS',b'FLAC')) or (len(sample)>12 and sample[4:8]==b'ftyp'))
-              binary_sample=bool(sample) and sum(1 for b in sample if b==0 or b<9 or 13<b<32 or b>126)>len(sample)*0.08
-              known_media=bool(re.search(r'\.(?:tar\.(?:gz|bz2|xz|zst)|zip|rar|7z|tar|tgz|gz|bz2|xz|zst|mp4|mkv|avi|mov|webm|flv|ts|m4a|mp3|aac|ogg|opus|wav|flac)$',path))
-              if ctype.startswith(('video/','audio/')) or ctype in ('application/octet-stream','binary/octet-stream','application/zip','application/x-tar','application/x-7z-compressed','application/vnd.rar') or signatures or binary_sample or known_media:
-                  return 'direct',headers,final
-              return 'html',headers,final
-          def supported_site(url):
-              # موقع مدعوم = yt-dlp يعرف له مستخرجًا خاصًا (ليس Generic). الصفحات الأخرى تمر على المسار العام.
-              import yt_dlp
-              try:
-                  with yt_dlp.YoutubeDL({'quiet':True,'no_warnings':True,'skip_download':True,'noplaylist':True}) as y:
-                      info=y.extract_info(url,download=False)
-                  key=(info or {}).get('extractor_key') or ''
-                  return bool(key) and key.lower()!='generic'
-              except Exception as e:
-                  print(f'[route] تعذر فحص الموقع ({type(e).__name__}); المسار العام',flush=True)
-                  return False
-          def yt_download(url, dest='raw_input.mp4'):
-              import yt_dlp
+                  import yt_dlp
+              except ImportError:
+                  raise SourceError('unsupported','yt-dlp غير مثبت في هذه المهمة')
               last=[0.0]
               def hook(d):
                   now=time.monotonic()
                   if d.get('status')=='downloading' and now-last[0]>=5:
-                      last[0]=now; done=d.get('downloaded_bytes',0); total=d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                      last[0]=now
+                      done=d.get('downloaded_bytes',0); total=d.get('total_bytes') or d.get('total_bytes_estimate') or 0
                       update('تنزيل البث: '+pct_text(done,total))
-              opts={'outtmpl':dest,'format':'bestvideo+bestaudio/best','merge_output_format':'mp4','noplaylist':True,'concurrent_fragment_downloads':4,'progress_hooks':[hook],'quiet':True,'no_warnings':True}
-              with yt_dlp.YoutubeDL(opts) as y: y.download([url])
-              return Path(dest).is_file() and Path(dest).stat().st_size>0
-          async def parallel_download(client, doc, out_path, progress_cb, workers=6, chunk=256*1024):
+              opts={'outtmpl':str(OUT),'format':'bestvideo+bestaudio/best','merge_output_format':'mp4','noplaylist':True,'concurrent_fragment_downloads':4,'progress_hooks':[hook],'quiet':True,'no_warnings':True}
+              try:
+                  with yt_dlp.YoutubeDL(opts) as y: y.download([url])
+              except Exception as e:
+                  raise SourceError('network',f'yt-dlp: {str(e)[:160]}')
+              if not(OUT.is_file() and OUT.stat().st_size>0): raise SourceError('unsupported','yt-dlp لم ينتج ملفًا')
+
+          def supported_site(url):
+              # موقع مدعوم = له مستخرج خاص في yt-dlp، وليس Generic.
+              try:
+                  import yt_dlp
+                  with yt_dlp.YoutubeDL({'quiet':True,'no_warnings':True,'skip_download':True,'noplaylist':True}) as y:
+                      info=y.extract_info(url,download=False)
+                  key=(info or {}).get('extractor_key') or ''
+                  return bool(key) and key.lower()!='generic'
+              except Exception:
+                  return False
+
+          def download_stream(url):
+              print('[route] stream: yt-dlp',flush=True)
+              yt_download(url)
+
+          def page_extract(url):
+              import requests
+              from bs4 import BeautifulSoup
+              print('[route] page: yt-dlp generic ثم استخراج الروابط',flush=True)
+              try:
+                  yt_download(url); return
+              except SourceError:
+                  OUT.unlink(missing_ok=True)
+              r=requests.get(url,timeout=30,headers={'User-Agent':UA})
+              if r.status_code in (404,410): raise SourceError('expired',f'HTTP {r.status_code}')
+              soup=BeautifulSoup(r.content,'html.parser'); cands=[]
+              for tag in soup.find_all(['video','audio','source'],limit=30):
+                  u=tag.get('src') or tag.get('data-src')
+                  if u: cands.append(urllib.parse.urljoin(url,u))
+              for meta in soup.find_all('meta',limit=100):
+                  if (meta.get('property','').lower().startswith('og:video') or meta.get('name','').lower()=='twitter:player:stream') and meta.get('content'):
+                      cands.append(urllib.parse.urljoin(url,meta['content']))
+              for c in list(dict.fromkeys(cands))[:6]:
+                  try:
+                      info=probe(c)
+                  except SourceError:
+                      continue
+                  k=classify(info)
+                  try:
+                      if k=='direct': download_direct(info); return
+                      if k=='stream': download_stream(c); return
+                  except SourceError:
+                      OUT.unlink(missing_ok=True)
+              raise SourceError('unsupported','تعذر العثور على ملف وسائط في الصفحة')
+
+          def run_web(url):
+              update('فحص مصدر التنزيل',True)
+              info=probe(url)
+              kind=classify(info)
+              print(f'[route] نوع المصدر: {kind}',flush=True)
+              if kind=='direct':
+                  return download_direct(info)
+              if kind=='stream':
+                  return download_stream(url)
+              if supported_site(url):
+                  print('[route] موقع مدعوم: yt-dlp',flush=True)
+                  return yt_download(url)
+              return page_extract(url)
+
+          # ---------------- تيليجرام: توجيه مباشر ومسار احتياطي ----------------
+          def link_target(u):
+              from telethon.tl.types import PeerChannel
+              parts=[x for x in urllib.parse.urlparse(u).path.split('/') if x]
+              if len(parts)<2 or not parts[-1].isdigit(): raise SourceError('unsupported','رابط تيليجرام غير صالح')
+              if parts[0]=='c' and len(parts)>=3 and parts[1].isdigit(): return PeerChannel(int(parts[1])),int(parts[-1])
+              return parts[0],int(parts[-1])
+
+          async def parallel_download(client,doc,cb,workers=6,chunk=256*1024):
               size=doc.size
-              if not size: raise RuntimeError('حجم الملف غير معروف')
-              with open(out_path,'wb') as f: f.truncate(size)
-              fd=os.open(out_path,os.O_WRONLY)
-              stride=chunk*workers
-              state={'done':0}
+              with open(OUT,'wb') as f: f.truncate(size)
+              fd=os.open(OUT,os.O_WRONLY)
+              stride=chunk*workers; state={'done':0}
               async def worker(start):
                   off=start
                   while off<size:
                       async for part in client.iter_download(doc,offset=off,limit=chunk,request_size=chunk,stride=stride):
-                          os.pwrite(fd,part,off)
-                          off+=stride
-                          state['done']+=len(part)
-                          progress_cb(state['done'],size)
+                          os.pwrite(fd,part,off); off+=stride
+                          state['done']+=len(part); cb(state['done'],size)
                           if off>=size: break
               tasks=[asyncio.ensure_future(worker(i*chunk)) for i in range(workers)]
               try:
                   await asyncio.gather(*tasks)
               except Exception:
                   for t in tasks: t.cancel()
-                  await asyncio.gather(*tasks, return_exceptions=True)
+                  await asyncio.gather(*tasks,return_exceptions=True)
                   raise
               finally:
                   os.close(fd)
-              if state['done']!=size: raise RuntimeError(f"حجم متوازٍ غير مطابق: {state['done']}/{size}")
-              print(f"[tg] parallel download ok: {size/1048576:.1f} MB", flush=True)
-          async def telegram():
+              if state['done']!=size: raise SourceError('network',f"حجم متوازٍ غير مطابق {state['done']}/{size}")
+
+          async def tg_fetch(mode):
               from telethon import TelegramClient
               from telethon.sessions import StringSession
-              from telethon.tl.types import PeerChannel
-              from urllib.parse import urlparse
-              def link_target(u):
-                  parts=[x for x in urlparse(u).path.split('/') if x]
-                  if len(parts)<2 or not parts[-1].isdigit(): return None,None
-                  if parts[0]=='c' and len(parts)>=3 and parts[1].isdigit(): return PeerChannel(int(parts[1])),int(parts[-1])
-                  return parts[0],int(parts[-1])
-              if MID_ENV:
-                  # ملف أُرسل إلى البوت: البوت هو صاحب الرسالة ويقرأها بمعرّفها مباشرة.
-                  print('[tg] route: bot (uploaded message)', flush=True)
-                  client=TelegramClient(StringSession(),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
+              API=int(os.environ['TG_API_ID']); HASH=os.environ['TG_API_HASH']
+              if mode=='bot':
+                  client=TelegramClient(StringSession(),API,HASH,request_retries=2,connection_retries=2,auto_reconnect=True)
                   await client.start(bot_token=os.environ['BOT_TOKEN'])
-                  peer,msgid=int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)
+                  peer,mid=int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)
               else:
-                  # رابط t.me: حساب المستخدم يرى الدردشات التي ينتمي إليها.
-                  print('[tg] route: session (t.me link)', flush=True)
-                  client=TelegramClient(StringSession(os.getenv('TG_SESSION','')),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'],request_retries=2,connection_retries=2,auto_reconnect=True)
+                  client=TelegramClient(StringSession(os.getenv('TG_SESSION','')),API,HASH,request_retries=2,connection_retries=2,auto_reconnect=True)
                   await client.connect()
-                  if not await client.is_user_authorized(): raise RuntimeError('جلسة تيليجرام غير مصرح بها')
+                  if not await client.is_user_authorized(): raise SourceError('denied','جلسة تيليجرام غير مصرح بها')
                   try: await client.get_dialogs(limit=100)
                   except Exception: pass
-                  peer,msgid=link_target(URL)
-              if peer is None: raise RuntimeError('رابط رسالة تيليجرام غير صالح')
-              msg=await client.get_messages(peer,ids=msgid)
-              supported=bool(msg and any(getattr(msg,k,None) for k in ('video','audio','voice','video_note','animation')))
-              doc=getattr(msg,'document',None) if msg else None
-              if doc:
-                  mime=(getattr(doc,'mime_type','') or '').lower()
-                  names=[(getattr(attr,'file_name','') or '').lower() for attr in (getattr(doc,'attributes',[]) or [])]
-                  supported=supported or mime.startswith(('video/','audio/')) or mime in ('application/zip','application/x-7z-compressed','application/vnd.rar','application/x-tar','application/gzip','application/x-gzip','application/x-bzip2','application/x-xz','application/zstd') or any(n.endswith(('.zip','.rar','.7z','.tar','.tgz','.tar.gz','.tar.bz2','.tar.xz','.gz','.bz2','.xz','.zst','.mp4','.mkv','.mov','.avi','.webm','.mp3','.m4a','.aac','.opus','.ogg','.wav','.flac')) for n in names)
-              if not supported and doc is None: raise RuntimeError('رسالة تيليجرام لا تحتوي ملفًا')
+                  peer,mid=((int(os.environ['SOURCE_CHAT_ID']),int(MID_ENV)) if MID_ENV else link_target(URL))
               last=[0.0]
               def cb(done,total):
                   now=time.monotonic()
                   if now-last[0]>=5:
                       last[0]=now; update('تنزيل تيليجرام: '+pct_text(done,total))
               try:
-                  for attempt in range(1,4):
+                  msg=await client.get_messages(peer,ids=mid)
+                  doc=getattr(msg,'document',None) if msg else None
+                  if doc is None: raise SourceError('unsupported','الرسالة لا تحتوي ملفًا')
+                  print(f'[tg] route: {mode}, size={doc.size}',flush=True)
+                  if doc.size>=PARALLEL_MIN_BYTES:
                       try:
-                          if doc is not None and (doc.size or 0) >= PARALLEL_MIN_BYTES:
-                              try:
-                                  await parallel_download(client, doc, 'raw_input.mp4', cb)
-                                  result='raw_input.mp4'
-                              except Exception as pe:
-                                  print(f'[tg] التنزيل المتوازي فشل ({type(pe).__name__}: {str(pe)[:120]})، أعود للاتصال الواحد', flush=True)
-                                  Path('raw_input.mp4').unlink(missing_ok=True)
-                                  result=await client.download_media(msg,file='raw_input.mp4',progress_callback=cb)
-                          else:
-                              result=await client.download_media(msg,file='raw_input.mp4',progress_callback=cb)
-                          if result and Path('raw_input.mp4').is_file() and Path('raw_input.mp4').stat().st_size>0: break
-                          raise RuntimeError('تنزيل تيليجرام لم ينتج ملفًا')
-                      except Exception:
-                          Path('raw_input.mp4').unlink(missing_ok=True)
-                          if attempt==3: raise
-                          await asyncio.sleep(3*attempt)
-              finally: await client.disconnect()
-          if MID_ENV or (URL and TG_RE.match(URL)):
-              venv=os.path.expanduser('~/.venvs/fetch')
-              asyncio.run(telegram())
-          elif URL and supported_site(URL):
-              update('تنزيل من موقع مدعوم',True)
-              print('[route] supported site: yt-dlp extractor',flush=True)
-              if not yt_download(URL): raise RuntimeError('تعذر التنزيل من الموقع المدعوم')
-          elif URL:
-              update('فحص مصدر التنزيل',True)
-              print('[route] generic source: direct/stream/page',flush=True)
-              kind,headers,final=probe(URL)
-              total=int(headers.get('Content-Length','0') or 0)
-              cr=headers.get('Content-Range',''); m=re.search(r'/([0-9]+)$',cr)
-              if m: total=int(m.group(1))
-              if kind=='direct':
-                  print(f'[source] direct media/file; length={total or "unknown"}; range={headers.get("Accept-Ranges","unknown")}')
-                  os.environ['RANGE_CAPABLE']=headers.get('X-Probe-Range','no')
-                  download_direct(final,total)
-              elif kind=='stream':
-                  print('[source] HLS/DASH stream')
-                  if not yt_download(final): raise RuntimeError('فشل تنزيل البث')
-              else:
-                  print('[source] HTML page; trying yt-dlp before limited extraction fallback')
+                          await parallel_download(client,doc,cb)
+                          update('اكتمل التنزيل من تيليجرام: 100%',True); return
+                      except Exception as e:
+                          print(f'[tg] التنزيل المتوازي فشل ({type(e).__name__})، أعود للاتصال الواحد',flush=True)
+                          OUT.unlink(missing_ok=True)
+                  await client.download_media(msg,file=str(OUT),progress_callback=cb)
+                  update('اكتمل التنزيل من تيليجرام: 100%',True)
+              finally:
+                  await client.disconnect()
+
+          def run_telegram():
+              order=['bot','session'] if (MID_ENV and os.getenv('BOT_TOKEN')) else ['session']
+              last=None
+              for i,mode in enumerate(order):
                   try:
-                      if not yt_download(URL): raise RuntimeError('empty yt-dlp output')
-                  except Exception:
-                      import requests
-                      from bs4 import BeautifulSoup
-                      with requests.get(URL,timeout=30,headers={'User-Agent':'Mozilla/5.0'},stream=True) as page:
-                          if page.status_code != 200: raise RuntimeError('page fetch failed')
-                          content=bytearray()
-                          for block in page.iter_content(65536):
-                              if block: content.extend(block)
-                              if len(content)>=2*1024*1024: break
-                      soup=BeautifulSoup(bytes(content),'html.parser'); candidates=[]
-                      for tag in soup.find_all(['video','audio','source'],limit=30):
-                          u=tag.get('src') or tag.get('data-src')
-                          if u: candidates.append(urllib.parse.urljoin(URL,u))
-                      for meta in soup.find_all('meta',limit=100):
-                          if (meta.get('property','').lower().startswith('og:video') or meta.get('name','').lower()=='twitter:player:stream') and meta.get('content'):
-                              candidates.append(urllib.parse.urljoin(URL,meta['content']))
-                      candidates=list(dict.fromkeys(candidates))[:6]
-                      ok=False
-                      for candidate in candidates:
-                          typ,hd,fu=probe(candidate)
-                          try:
-                              if typ=='stream': ok=yt_download(fu)
-                              elif typ=='direct':
-                                  cr=hd.get('Content-Range',''); mm=re.search(r'/([0-9]+)$',cr); sz=int(mm.group(1)) if mm else int(hd.get('Content-Length','0') or 0)
-                                  os.environ['RANGE_CAPABLE']=hd.get('X-Probe-Range','no')
-                                  download_direct(fu,sz); ok=True
-                              if ok: break
-                          except Exception: pass
-                      if not ok:
-                          try:
-                              subprocess.run([os.path.expanduser('~/.venvs/fetch/bin/python'),'-m','pip','install','--disable-pip-version-check','playwright'],check=True,stdout=subprocess.DEVNULL)
-                              subprocess.run([os.path.expanduser('~/.venvs/fetch/bin/python'),'-m','playwright','install','--with-deps','chromium'],check=True,stdout=subprocess.DEVNULL)
-                              from playwright.sync_api import sync_playwright
-                              with sync_playwright() as pw:
-                                  browser=pw.chromium.launch(headless=True,args=['--no-sandbox'])
-                                  page=browser.new_page(); found=[]
-                                  page.on('response',lambda r: found.append(r.url) if ('video' in r.headers.get('content-type','') or re.search(r'\.(m3u8|mpd|mp4)(\?|$)',r.url,re.I)) else None)
-                                  page.goto(URL,wait_until='domcontentloaded',timeout=45000); page.wait_for_timeout(10000); browser.close()
-                              for candidate in list(dict.fromkeys(found))[:6]:
-                                  try:
-                                      if yt_download(candidate): ok=True; break
-                                  except Exception: pass
-                          except Exception as e: print(f'[fallback] browser unavailable: {type(e).__name__}')
-                      if not ok: raise RuntimeError('تعذر العثور على ملف وسائط صالح في صفحة الويب')
-          else:
-              raise RuntimeError('لا يوجد message_id أو URL')
-          if not Path('raw_input.mp4').is_file() or Path('raw_input.mp4').stat().st_size==0: raise RuntimeError('التنزيل لم ينتج ملفًا صالحًا')
+                      asyncio.run(tg_fetch(mode)); return
+                  except SourceError as e:
+                      last=e
+                  except Exception as e:
+                      last=SourceError('network',f'{type(e).__name__}: {str(e)[:160]}')
+                  if i+1<len(order):
+                      print(f'[route] فشل مسار {mode} ({last.kind})، أجرّب الاحتياطي',flush=True)
+                      OUT.unlink(missing_ok=True)
+              raise last
+
+          # ---------------- الدالة الشرطية الرئيسية ----------------
+          def main():
+              if MID_ENV or (URL and TG_RE.match(URL)):
+                  run_telegram()
+              elif URL:
+                  run_web(URL)
+              else:
+                  raise SourceError('unsupported','لا يوجد message_id أو URL')
+              if not(OUT.is_file() and OUT.stat().st_size>0):
+                  raise SourceError('network','التنزيل لم ينتج ملفًا صالحًا')
+              print(f'[done] {OUT.stat().st_size} bytes',flush=True)
+
+          if __name__=='__main__':
+              try:
+                  main()
+              except SourceError as e:
+                  print(f'[download] failed: {e.kind}: {MESSAGES.get(e.kind,"")} ({e.detail[:200]})',file=sys.stderr)
+                  sys.exit(1)
           PY
           "$HOME/.venvs/fetch/bin/python" download_source.py
 
