@@ -176,14 +176,18 @@ export class JobState {
       const total = Number.parseInt(body.total, 10);
       if (total > 0) meta.total = total;
     } else if (kind === "download") {
+      if (!meta.dl_start && percent > 0) meta.dl_start = Date.now();
       meta.dl = Math.max(meta.dl, percent);
       meta.dl_speed = percent >= 100 ? 0 : Math.max(0, Number(body.speed) || 0);
     } else if (kind === "encode") {
       const key = chunkKey(body.chunk);
       const previous = meta.chunks[key] || 0;
       const next = Math.max(previous, percent);
+      if (!meta.chunk_start) meta.chunk_start = {};
+      if (!meta.chunk_start[key] && next > 0) meta.chunk_start[key] = Date.now();
       meta.chunks[key] = next;
     } else if (kind === "upload") {
+      if (!meta.up_start && percent > 0) meta.up_start = Date.now();
       meta.up = Math.max(meta.up, percent);
       meta.up_speed = percent >= 100 ? 0 : Math.max(0, Number(body.speed) || 0);
       force = percent >= 100;
@@ -312,7 +316,7 @@ function activeStage(meta, enc) {
   return "download";
 }
 
-function renderProgress(meta) {
+function renderProgress(meta, now = Date.now()) {
   const enc = progressState(meta);
   const finished = meta.status === "done" || meta.up >= 100;
   const active = activeStage(meta, enc);
@@ -343,6 +347,7 @@ function renderProgress(meta) {
       if ((stage === "download" || stage === "upload") && speeds[stage] > 0) {
         lines.push(`⚡ ${formatSpeed(speeds[stage])}`);
       }
+      lines.push(formatRemaining(stageEta(stage, meta, enc, now)));
     }
   });
 
@@ -351,6 +356,45 @@ function renderProgress(meta) {
   else if (finished) lines.push("", "✅ تم إرسال الملف");
 
   return lines.join("\n");
+}
+
+// الوقت المتبقي: يُقدَّر من الوقت المنقضي ونسبة الإنجاز، لأن الـ Worker لا يعرف حجم الملف.
+// يبدأ التقدير بعد 10 ثوانٍ من أول نسبة صالحة، وإلا يظهر "جارٍ الحساب".
+function etaSimple(startMs, percent, now) {
+  if (!startMs || percent <= 0) return null;
+  const elapsed = (now - startMs) / 1000;
+  if (elapsed < 10) return null;
+  if (percent >= 100) return 0;
+  return (elapsed * (100 - percent)) / percent;
+}
+
+// الضغط: العملية لا تنتهي إلا بانتهاء أبطأ جزء، فنأخذ الأكبر من تقديرات الأجزاء غير المكتملة.
+function etaEncode(meta, now) {
+  if (!(meta.total > 0)) return null;
+  let worst = 0;
+  for (let i = 0; i < meta.total; i += 1) {
+    const key = String(i).padStart(3, "0");
+    const p = meta.chunks[key] || 0;
+    if (p >= 100) continue;
+    const eta = etaSimple(meta.chunk_start?.[key], p, now);
+    if (eta === null) return null;
+    worst = Math.max(worst, eta);
+  }
+  return worst;
+}
+
+function stageEta(stage, meta, enc, now) {
+  if (stage === "download") return etaSimple(meta.dl_start, meta.dl, now);
+  if (stage === "upload") return etaSimple(meta.up_start, meta.up, now);
+  return etaEncode(meta, now);
+}
+
+function formatRemaining(seconds) {
+  if (seconds === null || seconds === undefined) return "⏱ جارٍ الحساب";
+  if (seconds < 60) return "⏱ متبقٍ أقل من دقيقة";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `⏱ متبقٍ حوالي ${minutes} د`;
+  return `⏱ متبقٍ حوالي ${Math.floor(minutes / 60)} س ${minutes % 60} د`;
 }
 
 function progressBar(percent) {
