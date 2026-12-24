@@ -902,37 +902,52 @@ jobs:
           SPLIT_THRESHOLD=300
           MIN_CHUNK=90
           MAX_CHUNK=2400
-          MAX_PARALLEL=10
+          # 20 عاملًا للفيديوهات من ساعة فأكثر، و10 لما دون ذلك.
+          if [ "$DURATION" -ge 3600 ]; then MAX_PARALLEL=20; else MAX_PARALLEL=10; fi
 
-          if [ "$DURATION" -gt "$SPLIT_THRESHOLD" ]; then
+          if [ "$DURATION" -le "$SPLIT_THRESHOLD" ]; then
+            N=1
+          else
             N=$(( DURATION / MIN_CHUNK ))
             [ "$N" -gt "$MAX_PARALLEL" ] && N=$MAX_PARALLEL
             [ "$N" -lt 1 ] && N=1
             N_SAFETY=$(( (DURATION + MAX_CHUNK - 1) / MAX_CHUNK ))
             [ "$N_SAFETY" -gt "$MAX_PARALLEL" ] && N_SAFETY=$MAX_PARALLEL
             [ "$N_SAFETY" -gt "$N" ] && N=$N_SAFETY
-            SEGMENT_TIME=$(( (DURATION + N - 1) / N ))
-            echo "Splitting into ~${N} chunks, ${SEGMENT_TIME}s each"
+          fi
+          echo "Planned chunks: $N"
 
-            echo "Splitting on existing keyframes; stream-copy cannot force new keyframes"
-
-            "$FFMPEG" -hide_banner -nostdin -y \
-              -i raw_input.mp4 \
-              -map 0:v:0 \
-              -c:v copy \
-              -f segment \
-              -segment_time "$SEGMENT_TIME" \
-              -break_non_keyframes 0 \
-              -reset_timestamps 1 \
-              -avoid_negative_ts make_zero \
-              'chunks_raw/chunk_%03d.mkv'
+          if [ "$N" -eq 1 ]; then
+            "$FFMPEG" -hide_banner -nostdin -y -i raw_input.mp4 -map 0:v:0 -c copy \
+              -avoid_negative_ts make_zero chunks_raw/chunk_000.mkv
           else
-            "$FFMPEG" -hide_banner -nostdin -y \
-              -i raw_input.mp4 \
-              -map 0:v:0 \
-              -c copy \
-              -avoid_negative_ts make_zero \
-              chunks_raw/chunk_000.mkv
+            # نقاط القطع تُختار من الإطارات المفتاحية الفعلية، فيخرج العدد المطلوب بالضبط.
+            "$FFPROBE" -v error -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 raw_input.mp4 > /tmp/keyframes.txt
+            BOUNDS=$(python3 - "$DURATION_FULL" "$N" <<'PY'
+          import sys
+          dur=float(sys.argv[1]); n=int(sys.argv[2])
+          kf=sorted({float(x) for x in open('/tmp/keyframes.txt') if x.strip()})
+          chosen=[]; last=0.0
+          for k in range(1,n):
+              target=dur*k/n
+              pool=[t for t in kf if t>last and t<dur-1.0]
+              if not pool:
+                  print("no keyframe available for boundary %d" % k, file=sys.stderr); sys.exit(2)
+              pick=min(pool,key=lambda t:abs(t-target))
+              chosen.append(pick); last=pick
+          print(','.join('%.6f' % t for t in chosen))
+          PY
+          )
+            echo "Cut points (keyframes): $BOUNDS"
+            "$FFMPEG" -hide_banner -nostdin -y -i raw_input.mp4 -map 0:v:0 -c:v copy \
+              -f segment -segment_times "$BOUNDS" -reset_timestamps 1 -avoid_negative_ts make_zero \
+              'chunks_raw/chunk_%03d.mkv'
+          fi
+
+          ACTUAL=$(find chunks_raw -maxdepth 1 -type f -name 'chunk_*.mkv' | wc -l)
+          if [ "$ACTUAL" -ne "$N" ]; then
+            echo "Split mismatch: planned $N chunks, produced $ACTUAL" >&2
+            exit 1
           fi
 
           TOTAL_CHUNK_DUR=$(for f in chunks_raw/chunk_*.mkv; do
@@ -946,6 +961,7 @@ jobs:
 
           find chunks_raw -maxdepth 1 -type f -name 'chunk_*.mkv' -size +0c | sort > /tmp/chunks.txt
           test -s /tmp/chunks.txt
+          if [ "$(wc -l < /tmp/chunks.txt)" -gt 20 ]; then echo "Too many chunks: $(wc -l < /tmp/chunks.txt) (max 20)" >&2; exit 1; fi
           CHUNKS_JSON=$(sed 's#^.*/chunk_##; s#\.mkv$##' /tmp/chunks.txt | jq -R . | jq -s -c .)
           echo "chunks=$CHUNKS_JSON" >> "$GITHUB_OUTPUT"
 
@@ -1048,6 +1064,96 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      - name: رفع الجزء الخام 010
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '010')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-010
+          path: chunks_raw/chunk_010.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 011
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '011')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-011
+          path: chunks_raw/chunk_011.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 012
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '012')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-012
+          path: chunks_raw/chunk_012.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 013
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '013')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-013
+          path: chunks_raw/chunk_013.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 014
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '014')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-014
+          path: chunks_raw/chunk_014.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 015
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '015')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-015
+          path: chunks_raw/chunk_015.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 016
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '016')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-016
+          path: chunks_raw/chunk_016.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 017
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '017')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-017
+          path: chunks_raw/chunk_017.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 018
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '018')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-018
+          path: chunks_raw/chunk_018.mkv
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: رفع الجزء الخام 019
+        if: github.event.inputs.codec != 'audio' && contains(fromJSON(steps.segment.outputs.chunks), '019')
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-chunk-019
+          path: chunks_raw/chunk_019.mkv
+          retention-days: 1
+          if-no-files-found: error
+
       - name: رفع الصوت المضغوط
         uses: actions/upload-artifact@v4
         with:
@@ -1067,7 +1173,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 20
       matrix:
         chunk: ${{ fromJSON(needs.split-video.outputs.chunks) }}
     steps:
