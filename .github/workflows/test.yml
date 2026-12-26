@@ -10,10 +10,10 @@ on:
       max_seconds:
         default: '0'
       model:
-        description: 'Model (BS-Roformer-Viperx-1297.ckpt | Mel-Band-Roformer.ckpt | UVR-MDX-NET-Inst_HQ_3.onnx | MDX23C-8KFFT-InstVoc_HQ.ckpt)'
-        default: 'BS-Roformer-Viperx-1297.ckpt'
+        description: 'Preferred model (will fallback if not found)'
+        default: 'vocals_mel_band_roformer.ckpt'
       also_demucs_ney:
-        description: 'Try to remove ney by Demucs 6-stem on vocals? (true/false)'
+        description: 'Try to remove ney by Demucs 6-stem on vocals?'
         default: 'false'
         type: string
 
@@ -42,54 +42,73 @@ jobs:
           sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
           sudo apt-get update && sudo apt-get install -y aria2 ffmpeg
 
-      - name: Download audio (aria2c accelerated)
+      - name: Download audio
         run: |
           mkdir -p audio output
           MAX=""; [ "$MAX_SECONDS" != "0" ] && MAX="-t $MAX_SECONDS"
-          if aria2c -x16 -s16 -k1M --file-allocation=none \
-              --summary-interval=0 --console-log-level=warn \
-              -d audio -o raw.bin "$AUDIO_URL"; then
-            ffmpeg -y -i audio/raw.bin $MAX -vn -ar 44100 -ac 2 audio/input.wav
-          else
-            ffmpeg -y -i "$AUDIO_URL" $MAX -vn -ar 44100 -ac 2 audio/input.wav
-          fi
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            --summary-interval=0 --console-log-level=warn \
+            -d audio -o raw.bin "$AUDIO_URL" || \
+            curl -L -o audio/raw.bin "$AUDIO_URL"
+          ffmpeg -y -i audio/raw.bin $MAX -vn -ar 44100 -ac 2 audio/input.wav
           ls -lh audio/input.wav
-          ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav
 
-      - name: Install audio-separator (UVR5 successor)
+      - name: Install audio-separator
         run: |
           pip install --upgrade pip
           pip install "audio-separator[cpu]" soundfile numpy scipy telethon cryptg
 
-      - name: Run separation (UVR5/Roformer)
+      - name: List available models
+        continue-on-error: true
         run: |
-          echo "=== Model: $MODEL ==="
-          audio-separator audio/input.wav \
-            --model_filename "$MODEL" \
-            --output_dir output/ \
-            --output_format WAV 2>&1 || {
-              echo "audio-separator failed, trying onnxruntime fallback"
-              pip install onnxruntime
-              audio-separator audio/input.wav --model_filename "$MODEL" --output_dir output/ --output_format WAV 2>&1
-            }
+          echo "=== AVAILABLE MODELS ==="
+          audio-separator --list_models 2>&1 | tee /tmp/models.txt | head -200 || true
+          echo "=== roformer models ==="
+          grep -i roformer /tmp/models.txt || true
+          echo "=== mdx models ==="
+          grep -i mdx /tmp/models.txt || true
+
+      - name: Run separation (with fallback)
+        run: |
+          echo "=== Preferred: $MODEL ==="
+          FALLBACKS="vocals_mel_band_roformer.ckpt mel_band_roformer_kim_ft_unwa.ckpt model_bs_roformer_ep_317_sdr_12.9755.ckpt model_bs_roformer_ep_368_sdr_12.9628.ckpt UVR-MDX-NET-Inst_HQ_3.onnx UVR-MDX-NET-Voc_FT.onnx"
+
+          WORKED=""
+          for M in "$MODEL" $FALLBACKS; do
+            echo ">>> Trying: $M"
+            if audio-separator audio/input.wav \
+                --model_filename "$M" \
+                --output_dir output/ \
+                --output_format WAV 2>&1 | tee /tmp/sep.log; then
+              if ls output/*.wav >/dev/null 2>&1; then
+                WORKED="$M"
+                echo ">>> SUCCESS with $M"
+                break
+              fi
+            fi
+            echo ">>> FAILED with $M"
+            rm -f output/*.wav
+          done
+
+          if [ -z "$WORKED" ]; then
+            echo "ERROR: all models failed"
+            exit 1
+          fi
+          echo "USED_MODEL=$WORKED" >> $GITHUB_ENV
           ls -lh output/
 
       - name: Locate vocals stem
         id: stem
         run: |
-          echo "=== output files ==="
           find output -type f -name "*.wav" | sort
-
-          # Try common patterns
-          VOC=$(find output -type f -iname "*vocals*.wav" -o -iname "*vocal*.wav" | head -1)
+          VOC=$(find output -type f -iname "*vocals*.wav" | head -1)
           if [ -z "$VOC" ]; then
-            # fallback: pick the second wav (audio-separator usually yields 2: Vocals + Instrumental)
             VOC=$(find output -type f -name "*.wav" | sort | head -1)
           fi
-          echo "Selected vocals: $VOC"
+          echo "Selected: $VOC"
           echo "voc_path=$VOC" >> $GITHUB_OUTPUT
 
-      - name: Optional — try Demucs 6-stem on vocals (for ney removal)
+      - name: Optional — Demucs 6-stem on vocals
         if: env.ALSO_DEMUCS == 'true'
         run: |
           pip install demucs
@@ -98,24 +117,16 @@ jobs:
           python -m demucs -n htdemucs_6s "$VOC" -o output/demucs_pass/ 2>&1
           find output/demucs_pass -name "*.wav" -exec ls -lh {} \;
 
-          # Take vocals+drums+bass from second pass (drops other/guitar/piano — tries to remove ney)
           python - <<'PYEOF'
           import numpy as np, soundfile as sf
           from pathlib import Path
-          voc_input = "${{ steps.stem.outputs.voc_path }}"
-          voc_name = Path(voc_input).stem
-
-          # Locate demucs output dir
           base = None
           for p in Path("output/demucs_pass").rglob("*.wav"):
               if p.stem in ("vocals","drums","bass","other","guitar","piano"):
-                  base = p.parent
-                  break
+                  base = p.parent; break
           if base is None:
-              print("Demucs pass produced no stems"); raise SystemExit(0)
-
-          parts = []
-          sr0 = None
+              print("no demucs output"); raise SystemExit(0)
+          parts, sr0 = [], None
           for name in ("vocals","drums","bass"):
               f = base / f"{name}.wav"
               if not f.exists(): continue
@@ -124,7 +135,7 @@ jobs:
               if sr0 is None: sr0 = sr
               parts.append(a)
           if not parts:
-              print("no stems loaded"); raise SystemExit(0)
+              print("no stems"); raise SystemExit(0)
           n = min(len(p) for p in parts)
           mixed = sum(p[:n] for p in parts)
           peak = np.max(np.abs(mixed))
@@ -133,26 +144,21 @@ jobs:
           print("Wrote output/vocals_no_ney.wav")
           PYEOF
 
-          # Override chosen vocals path if Demucs pass succeeded
           if [ -f output/vocals_no_ney.wav ]; then
             echo "voc_path=output/vocals_no_ney.wav" >> $GITHUB_OUTPUT
           fi
 
-      - name: Encode to Opus 14kbps (voice mode)
+      - name: Encode to Opus 14k
         run: |
           VOC="${{ steps.stem.outputs.voc_path }}"
           echo "Encoding: $VOC"
           ffmpeg -y -i "$VOC" \
             -c:a libopus -b:a 14k -vbr on -compression_level 10 \
             -application voip \
-            -metadata title="Clean Audio" \
             "output/${OUTPUT_NAME}"
-
           ls -lh "output/${OUTPUT_NAME}"
-          ffprobe -v error -show_entries format=bit_rate,duration,size \
-            -of default=nk=1:nw=1 "output/${OUTPUT_NAME}"
 
-      - name: Upload to Telegram channel
+      - name: Upload to Telegram
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -191,28 +197,13 @@ jobs:
                   os.environ["TG_API_HASH"],
               )
               await client.connect()
-              me = await client.get_me()
-              print(f"Logged in: {me.first_name}")
               channel = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
-              print(f"Channel: {channel.title}")
-
               out = f"output/{os.environ['OUTPUT_NAME']}"
               size = os.path.getsize(out)
-              print(f"Uploading: {out} ({size/1024:.1f} KB)")
-
-              t0 = time.time()
               fid = await upload_manual(client, out, workers=6)
-              dur = time.time() - t0
-              print(f"Uploaded in {dur:.1f}s")
-
-              caption = (
-                  f"🎵 {os.environ['OUTPUT_NAME']}\n"
-                  f"📦 {size/1024:.1f} KB\n"
-                  f"🎧 Opus 14kbps voice-optimized\n"
-                  f"🤖 UVR5 {os.environ['MODEL']}"
-              )
-              await client.send_file(channel, fid, caption=caption)
-              print("✅ Sent to channel")
+              await client.send_file(channel, fid,
+                  caption=f"🎵 {os.environ['OUTPUT_NAME']}\n📦 {size/1024:.1f} KB\n🤖 {os.environ.get('USED_MODEL','unknown')}")
+              print("✅ Sent")
               await client.disconnect()
 
           asyncio.run(main())
