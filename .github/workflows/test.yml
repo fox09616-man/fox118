@@ -12,16 +12,11 @@ on:
       max_seconds:
         default: '0'
         type: string
-      strategy:
-        description: 'vocals_sfx | vocals_only | vocals_sfx_plus'
-        default: 'vocals_sfx'
-        type: string
 
 env:
   AUDIO_URL: ${{ inputs.audio_url }}
   OUTPUT_NAME: ${{ inputs.output_name }}
   MAX_SECONDS: ${{ inputs.max_seconds }}
-  STRATEGY: ${{ inputs.strategy }}
 
 jobs:
   process:
@@ -70,35 +65,37 @@ jobs:
           pip install --upgrade pip
           pip install demucs soundfile numpy scipy telethon cryptg
 
-      - name: Separate stems (Demucs htdemucs_6s)
+      - name: Separate stems (Demucs htdemucs_6s — FULL 6 stems)
         run: |
-          echo "=== Running Demucs htdemucs_6s (this may take 5-15 min) ==="
+          echo "=== Running Demucs htdemucs_6s (6 stems, ~5-15 min) ==="
           cd audio
-          python -m demucs -n htdemucs_6s --two-stems=vocals input.wav -o stems/ 2>&1 || \
           python -m demucs -n htdemucs_6s input.wav -o stems/ 2>&1
           cd ..
           echo "=== Output files ==="
           find audio/stems -type f -name "*.wav" -exec ls -lh {} \;
 
-      - name: Recombine stems (strategy-based)
+      - name: Recombine stems (vocals + drums + bass, drop other/guitar/piano)
         run: |
           python - <<'EOF'
-          import os, numpy as np, soundfile as sf
+          import os
+          import numpy as np
+          import soundfile as sf
           from pathlib import Path
 
-          STRATEGY = os.environ["STRATEGY"]
-          print(f"Strategy: {STRATEGY}")
-
-          # Find stem files
+          # Find stems directory
           stem_dir = None
           for p in Path("audio/stems").rglob("*"):
-              if p.is_dir() and any((p / f"{s}.wav").exists() for s in ["vocals"]):
+              if p.is_dir() and (p / "vocals.wav").exists():
                   stem_dir = p
                   break
           if stem_dir is None:
-              print("ERROR: no stems dir found")
+              print("ERROR: stems dir not found")
               raise SystemExit(1)
-          print(f"Stems: {stem_dir}")
+
+          print(f"Stems dir: {stem_dir}")
+          print("Files found:")
+          for f in sorted(stem_dir.glob("*.wav")):
+              print(f"  {f.name} ({f.stat().st_size/1024/1024:.1f} MB)")
 
           def load(name):
               p = stem_dir / f"{name}.wav"
@@ -108,46 +105,44 @@ jobs:
               a, sr = sf.read(str(p))
               return a, sr
 
-          vocals, sr = load("vocals")
-          if vocals is None:
-              print("ERROR: no vocals stem")
+          # Keep: vocals + drums + bass
+          # Drop: other + guitar + piano (music)
+          keep = ["vocals", "drums", "bass"]
+
+          parts = []
+          sr_out = None
+          for name in keep:
+              a, sr = load(name)
+              if a is None:
+                  print(f"WARN: {name} missing, skip")
+                  continue
+              if sr_out is None:
+                  sr_out = sr
+              elif sr != sr_out:
+                  print(f"WARN: {name} sr={sr} differs from {sr_out}")
+              parts.append(a)
+              print(f"  + {name} ({len(a)/sr:.1f}s)")
+
+          if not parts:
+              print("ERROR: no stems loaded")
               raise SystemExit(1)
 
-          if STRATEGY == "vocals_only":
-              clean = vocals
-              print("Using: vocals only (dialogue only, no SFX)")
+          # Ensure all same length
+          min_len = min(len(p) for p in parts)
+          parts = [p[:min_len] for p in parts]
 
-          elif STRATEGY == "vocals_sfx":
-              # Keep dialogue + drums + bass (SFX), drop music (other+guitar+piano)
-              parts = [vocals]
-              for stem in ["drums", "bass"]:
-                  a, _ = load(stem)
-                  if a is not None:
-                      parts.append(a)
-              clean = sum(parts)
-              print("Using: vocals + drums + bass (dialogue + SFX)")
-
-          elif STRATEGY == "vocals_sfx_plus":
-              # Keep everything except guitar+piano (clearly music)
-              parts = [vocals]
-              for stem in ["drums", "bass", "other"]:
-                  a, _ = load(stem)
-                  if a is not None:
-                      parts.append(a)
-              clean = sum(parts)
-              print("Using: vocals + drums + bass + other (max SFX)")
-
-          else:
-              print(f"Unknown strategy: {STRATEGY}")
-              raise SystemExit(1)
+          # Sum
+          clean = sum(parts)
 
           # Prevent clipping
           peak = np.max(np.abs(clean))
           if peak > 0.99:
               clean = clean / peak * 0.99
 
-          sf.write("output/clean.wav", clean, sr)
-          print(f"Saved output/clean.wav ({len(clean)/sr:.1f}s)")
+          sf.write("output/clean.wav", clean, sr_out)
+          print(f"\nSaved output/clean.wav: {len(clean)/sr_out:.1f}s @ {sr_out}Hz")
+          print(f"Used stems: {keep}")
+          print(f"Dropped: other, guitar, piano")
           EOF
 
       - name: Encode to Opus 14kbps (Voice mode)
@@ -221,7 +216,8 @@ jobs:
                   f"🎵 {os.environ['OUTPUT_NAME']}\n"
                   f"📦 {size/1024:.1f} KB\n"
                   f"🎧 Opus 14kbps voice-optimized\n"
-                  f"🤖 Demucs htdemucs_6s ({os.environ['STRATEGY']})"
+                  f"🤖 Demucs htdemucs_6s (vocals + drums + bass)\n"
+                  f"✂️ Dropped: other, guitar, piano (music)"
               )
               await client.send_file(channel, fid, caption=caption)
               print("✅ Sent to channel")
