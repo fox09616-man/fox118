@@ -1,27 +1,28 @@
-name: Series Clean Hybrid (A vs B) + Opus14 + TG
+name: UVR5 Roformer Clean + Opus14 + TG
 
 on:
   workflow_dispatch:
     inputs:
       audio_url:
         required: true
-        type: string
-      base_name:
-        default: 'series'
-        type: string
+      output_name:
+        default: 'clean_14k.opus'
       max_seconds:
         default: '0'
-        type: string
-      vad_aggression:
-        description: 'VAD aggressiveness 0-3 (0=most speech)'
-        default: '1'
+      model:
+        description: 'Model (BS-Roformer-Viperx-1297.ckpt | Mel-Band-Roformer.ckpt | UVR-MDX-NET-Inst_HQ_3.onnx | MDX23C-8KFFT-InstVoc_HQ.ckpt)'
+        default: 'BS-Roformer-Viperx-1297.ckpt'
+      also_demucs_ney:
+        description: 'Try to remove ney by Demucs 6-stem on vocals? (true/false)'
+        default: 'false'
         type: string
 
 env:
   AUDIO_URL: ${{ inputs.audio_url }}
-  BASE_NAME: ${{ inputs.base_name }}
+  OUTPUT_NAME: ${{ inputs.output_name }}
   MAX_SECONDS: ${{ inputs.max_seconds }}
-  VAD_AGR: ${{ inputs.vad_aggression }}
+  MODEL: ${{ inputs.model }}
+  ALSO_DEMUCS: ${{ inputs.also_demucs_ney }}
 
 jobs:
   process:
@@ -32,21 +33,19 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Enable BBR + system tools
+      - name: Enable BBR + tools
         run: |
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
           sudo sysctl -w net.core.rmem_max=33554432
           sudo sysctl -w net.core.wmem_max=33554432
           sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
           sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
-          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
-          sudo apt-get update
-          sudo apt-get install -y aria2 ffmpeg
+          sudo apt-get update && sudo apt-get install -y aria2 ffmpeg
 
       - name: Download audio (aria2c accelerated)
         run: |
           mkdir -p audio output
-          if [ "$MAX_SECONDS" = "0" ]; then MAX=""; else MAX="-t $MAX_SECONDS"; fi
+          MAX=""; [ "$MAX_SECONDS" != "0" ] && MAX="-t $MAX_SECONDS"
           if aria2c -x16 -s16 -k1M --file-allocation=none \
               --summary-interval=0 --console-log-level=warn \
               -d audio -o raw.bin "$AUDIO_URL"; then
@@ -57,190 +56,103 @@ jobs:
           ls -lh audio/input.wav
           ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav
 
-      - name: Install core
+      - name: Install audio-separator (UVR5 successor)
         run: |
           pip install --upgrade pip
-          pip install demucs soundfile numpy scipy librosa webrtcvad-wheels telethon cryptg
+          pip install "audio-separator[cpu]" soundfile numpy scipy telethon cryptg
 
-      - name: Separate stems (Demucs htdemucs_6s — FULL)
+      - name: Run separation (UVR5/Roformer)
         run: |
-          cd audio
-          python -m demucs -n htdemucs_6s input.wav -o stems/ 2>&1
-          cd ..
-          find audio/stems -type f -name "*.wav" -exec ls -lh {} \;
+          echo "=== Model: $MODEL ==="
+          audio-separator audio/input.wav \
+            --model_filename "$MODEL" \
+            --output_dir output/ \
+            --output_format WAV 2>&1 || {
+              echo "audio-separator failed, trying onnxruntime fallback"
+              pip install onnxruntime
+              audio-separator audio/input.wav --model_filename "$MODEL" --output_dir output/ --output_format WAV 2>&1
+            }
+          ls -lh output/
 
-      - name: Generate A (Hybrid VAD + Demucs)
+      - name: Locate vocals stem
+        id: stem
         run: |
-          python - <<'EOF'
-          import os, numpy as np, soundfile as sf, webrtcvad
+          echo "=== output files ==="
+          find output -type f -name "*.wav" | sort
+
+          # Try common patterns
+          VOC=$(find output -type f -iname "*vocals*.wav" -o -iname "*vocal*.wav" | head -1)
+          if [ -z "$VOC" ]; then
+            # fallback: pick the second wav (audio-separator usually yields 2: Vocals + Instrumental)
+            VOC=$(find output -type f -name "*.wav" | sort | head -1)
+          fi
+          echo "Selected vocals: $VOC"
+          echo "voc_path=$VOC" >> $GITHUB_OUTPUT
+
+      - name: Optional — try Demucs 6-stem on vocals (for ney removal)
+        if: env.ALSO_DEMUCS == 'true'
+        run: |
+          pip install demucs
+          VOC="${{ steps.stem.outputs.voc_path }}"
+          mkdir -p output/demucs_pass
+          python -m demucs -n htdemucs_6s "$VOC" -o output/demucs_pass/ 2>&1
+          find output/demucs_pass -name "*.wav" -exec ls -lh {} \;
+
+          # Take vocals+drums+bass from second pass (drops other/guitar/piano — tries to remove ney)
+          python - <<'PYEOF'
+          import numpy as np, soundfile as sf
           from pathlib import Path
+          voc_input = "${{ steps.stem.outputs.voc_path }}"
+          voc_name = Path(voc_input).stem
 
-          VAD_AGR = int(os.environ.get("VAD_AGR", "1"))
-
-          orig, sr = sf.read("audio/input.wav")
-          if orig.ndim > 1: orig = orig.mean(axis=1)
-
-          # Find stems dir
-          stem_dir = None
-          for p in Path("audio/stems").rglob("*"):
-              if p.is_dir() and (p / "vocals.wav").exists():
-                  stem_dir = p; break
-          print(f"Stems: {stem_dir}")
-
-          def load(name):
-              p = stem_dir / f"{name}.wav"
-              if not p.exists(): return None
-              a, s = sf.read(str(p))
-              if a.ndim > 1: a = a.mean(axis=1)
-              return a
-
-          # Demucs clean (vocals+drums+bass)
-          parts = []
-          for s in ["vocals", "drums", "bass"]:
-              a = load(s)
-              if a is not None: parts.append(a)
-          min_len = min(len(p) for p in parts)
-          demucs_clean = sum(p[:min_len] for p in parts)[:len(orig)]
-          if len(demucs_clean) < len(orig):
-              demucs_clean = np.pad(demucs_clean, (0, len(orig) - len(demucs_clean)))
-
-          # VAD on original
-          vad = webrtcvad.Vad(VAD_AGR)
-          int16 = (orig * 32767).astype(np.int16).tobytes()
-          frame_ms = 30
-          frame_bytes = int(sr * frame_ms / 1000) * 2
-          speech_mask = np.zeros(len(orig), dtype=bool)
-          for i in range(0, len(int16) - frame_bytes, frame_bytes):
-              frame = int16[i:i+frame_bytes]
-              try:
-                  if vad.is_speech(frame, sr):
-                      s_idx = i // 2
-                      e_idx = min(s_idx + int(sr * frame_ms / 1000), len(orig))
-                      speech_mask[s_idx:e_idx] = True
-              except Exception:
-                  pass
-
-          speech_pct = 100 * speech_mask.mean()
-          print(f"Speech: {speech_pct:.1f}% of audio")
-
-          # Smooth transitions (100ms)
-          from scipy.ndimage import uniform_filter1d
-          alpha = uniform_filter1d(speech_mask.astype(float), size=int(sr * 0.1))
-          alpha = np.clip(alpha, 0, 1)
-
-          # Version A: speech=original, non-speech=Demucs
-          hybrid_a = orig * alpha + demucs_clean * (1 - alpha)
-
-          # Clip protection
-          peak = np.max(np.abs(hybrid_a))
-          if peak > 0.99: hybrid_a = hybrid_a / peak * 0.99
-
-          sf.write("output/hybrid_A.wav", hybrid_a, sr)
-          print(f"✅ A: {len(hybrid_a)/sr:.1f}s → output/hybrid_A.wav")
-          EOF
-
-      - name: Generate B (Hybrid + REPET music removal in speech)
-        run: |
-          python - <<'EOF'
-          import os, numpy as np, soundfile as sf, webrtcvad, librosa
-          from scipy.ndimage import uniform_filter1d
-          from pathlib import Path
-
-          VAD_AGR = int(os.environ.get("VAD_AGR", "1"))
-
-          orig, sr = sf.read("audio/input.wav")
-          if orig.ndim > 1: orig = orig.mean(axis=1)
-
-          # Reload demucs stems
-          stem_dir = None
-          for p in Path("audio/stems").rglob("*"):
-              if p.is_dir() and (p / "vocals.wav").exists():
-                  stem_dir = p; break
-
-          def load(name):
-              p = stem_dir / f"{name}.wav"
-              if not p.exists(): return None
-              a, _ = sf.read(str(p))
-              if a.ndim > 1: a = a.mean(axis=1)
-              return a
+          # Locate demucs output dir
+          base = None
+          for p in Path("output/demucs_pass").rglob("*.wav"):
+              if p.stem in ("vocals","drums","bass","other","guitar","piano"):
+                  base = p.parent
+                  break
+          if base is None:
+              print("Demucs pass produced no stems"); raise SystemExit(0)
 
           parts = []
-          for s in ["vocals", "drums", "bass"]:
-              a = load(s)
-              if a is not None: parts.append(a)
-          min_len = min(len(p) for p in parts)
-          demucs_clean = sum(p[:min_len] for p in parts)[:len(orig)]
-          if len(demucs_clean) < len(orig):
-              demucs_clean = np.pad(demucs_clean, (0, len(orig) - len(demucs_clean)))
+          sr0 = None
+          for name in ("vocals","drums","bass"):
+              f = base / f"{name}.wav"
+              if not f.exists(): continue
+              a, sr = sf.read(str(f))
+              if a.ndim > 1: a = a.mean(axis=1)
+              if sr0 is None: sr0 = sr
+              parts.append(a)
+          if not parts:
+              print("no stems loaded"); raise SystemExit(0)
+          n = min(len(p) for p in parts)
+          mixed = sum(p[:n] for p in parts)
+          peak = np.max(np.abs(mixed))
+          if peak > 0.99: mixed = mixed / peak * 0.99
+          sf.write("output/vocals_no_ney.wav", mixed, sr0)
+          print("Wrote output/vocals_no_ney.wav")
+          PYEOF
 
-          # VAD
-          vad = webrtcvad.Vad(VAD_AGR)
-          int16 = (orig * 32767).astype(np.int16).tobytes()
-          frame_bytes = int(sr * 30 / 1000) * 2
-          speech_mask = np.zeros(len(orig), dtype=bool)
-          for i in range(0, len(int16) - frame_bytes, frame_bytes):
-              try:
-                  if vad.is_speech(int16[i:i+frame_bytes], sr):
-                      s_idx = i // 2
-                      speech_mask[s_idx:s_idx + int(sr * 0.03)] = True
-              except Exception: pass
+          # Override chosen vocals path if Demucs pass succeeded
+          if [ -f output/vocals_no_ney.wav ]; then
+            echo "voc_path=output/vocals_no_ney.wav" >> $GITHUB_OUTPUT
+          fi
 
-          # ===== REPET on original (detect music) =====
-          hop = 512
-          S = np.abs(librosa.stft(orig, n_fft=2048, hop_length=hop))
-          Sn = S / (np.linalg.norm(S, axis=0, keepdims=True) + 1e-8)
-          rep = (Sn.T @ Sn).mean(axis=1)
-          rep_norm = (rep - rep.min()) / (rep.max() - rep.min() + 1e-8)
-          music_frame = rep_norm > 0.55
-
-          # ===== HPSS: extract harmonic (music + voiced speech) =====
-          y_harm, y_perc = librosa.effects.hpss(orig)
-
-          # ===== Music in speech regions: harmonic * repetitive =====
-          music_mask = np.zeros(len(orig), dtype=bool)
-          for i, is_m in enumerate(music_frame):
-              if is_m:
-                  music_mask[i*hop : min(i*hop + hop, len(orig))] = True
-
-          # Music removal: only where BOTH speech AND music
-          music_in_speech = y_harm * music_mask * speech_mask
-          clean_speech = orig - music_in_speech * 0.85  # 85% removal
-
-          # Prevent clipping
-          peak = np.max(np.abs(clean_speech))
-          if peak > 0.99: clean_speech = clean_speech / peak * 0.99
-
-          # Smooth transitions
-          alpha = uniform_filter1d(speech_mask.astype(float), size=int(sr * 0.1))
-          alpha = np.clip(alpha, 0, 1)
-
-          # Version B: speech=clean_speech (music removed), non-speech=Demucs
-          hybrid_b = clean_speech * alpha + demucs_clean * (1 - alpha)
-
-          peak = np.max(np.abs(hybrid_b))
-          if peak > 0.99: hybrid_b = hybrid_b / peak * 0.99
-
-          sf.write("output/hybrid_B.wav", hybrid_b, sr)
-          print(f"✅ B: {len(hybrid_b)/sr:.1f}s → output/hybrid_B.wav")
-          print(f"   music frames: {music_mask.mean()*100:.1f}%")
-          print(f"   speech+music overlap: {(music_mask & speech_mask).mean()*100:.1f}%")
-          EOF
-
-      - name: Encode A and B to Opus 14k
+      - name: Encode to Opus 14kbps (voice mode)
         run: |
-          for V in A B; do
-            ffmpeg -y -i "output/hybrid_${V}.wav" \
-              -c:a libopus -b:a 14k -vbr on -compression_level 10 \
-              -application voip \
-              -metadata title="Hybrid ${V}" \
-              "output/${BASE_NAME}_${V}_14k.opus"
-            echo "=== ${V} opus ==="
-            ls -lh "output/${BASE_NAME}_${V}_14k.opus"
-            ffprobe -v error -show_entries format=bit_rate,duration,size \
-              -of default=nk=1:nw=1 "output/${BASE_NAME}_${V}_14k.opus"
-          done
+          VOC="${{ steps.stem.outputs.voc_path }}"
+          echo "Encoding: $VOC"
+          ffmpeg -y -i "$VOC" \
+            -c:a libopus -b:a 14k -vbr on -compression_level 10 \
+            -application voip \
+            -metadata title="Clean Audio" \
+            "output/${OUTPUT_NAME}"
 
-      - name: Upload both versions to Telegram
+          ls -lh "output/${OUTPUT_NAME}"
+          ffprobe -v error -show_entries format=bit_rate,duration,size \
+            -of default=nk=1:nw=1 "output/${OUTPUT_NAME}"
+
+      - name: Upload to Telegram channel
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -284,35 +196,30 @@ jobs:
               channel = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
               print(f"Channel: {channel.title}")
 
-              for V in ["A", "B"]:
-                  fname = f"{os.environ['BASE_NAME']}_{V}_14k.opus"
-                  out_file = f"output/{fname}"
-                  size = os.path.getsize(out_file)
-                  print(f"\nUploading {V}: {fname} ({size/1024:.1f} KB)")
+              out = f"output/{os.environ['OUTPUT_NAME']}"
+              size = os.path.getsize(out)
+              print(f"Uploading: {out} ({size/1024:.1f} KB)")
 
-                  t0 = time.time()
-                  fid = await upload_manual(client, out_file, workers=6)
-                  dur = time.time() - t0
-                  print(f"  Uploaded in {dur:.1f}s")
+              t0 = time.time()
+              fid = await upload_manual(client, out, workers=6)
+              dur = time.time() - t0
+              print(f"Uploaded in {dur:.1f}s")
 
-                  if V == "A":
-                      desc = "Hybrid A: VAD + Demucs (original speech preserved, whispers intact)"
-                  else:
-                      desc = "Hybrid B: VAD + Demucs + REPET music removal in speech"
-
-                  caption = f"🎵 {fname}\n📦 {size/1024:.1f} KB\n🎧 Opus 14kbps\n{desc}"
-                  await client.send_file(channel, fid, caption=caption)
-                  print(f"  ✅ {V} sent")
-                  await asyncio.sleep(2)
-
+              caption = (
+                  f"🎵 {os.environ['OUTPUT_NAME']}\n"
+                  f"📦 {size/1024:.1f} KB\n"
+                  f"🎧 Opus 14kbps voice-optimized\n"
+                  f"🤖 UVR5 {os.environ['MODEL']}"
+              )
+              await client.send_file(channel, fid, caption=caption)
+              print("✅ Sent to channel")
               await client.disconnect()
 
           asyncio.run(main())
           EOF
 
-      - name: Upload artifacts (backup)
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: clean-hybrid-results
+          name: uvr-clean-result
           path: output/
