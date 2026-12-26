@@ -1,36 +1,38 @@
-name: Series Clean + Opus14 + TG Upload
+name: Series Clean (Demucs) + Opus14 + TG Upload
 
 on:
   workflow_dispatch:
     inputs:
       audio_url:
-        description: 'Direct audio/video URL'
         required: true
         type: string
       output_name:
-        description: 'Output filename'
         default: 'series_clean_14k.opus'
         type: string
       max_seconds:
-        description: 'Max seconds (0 = full)'
         default: '0'
+        type: string
+      strategy:
+        description: 'vocals_sfx | vocals_only | vocals_sfx_plus'
+        default: 'vocals_sfx'
         type: string
 
 env:
   AUDIO_URL: ${{ inputs.audio_url }}
   OUTPUT_NAME: ${{ inputs.output_name }}
   MAX_SECONDS: ${{ inputs.max_seconds }}
+  STRATEGY: ${{ inputs.strategy }}
 
 jobs:
   process:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Enable BBR + install system tools
+      - name: Enable BBR + system tools
         run: |
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
           sudo sysctl -w net.core.rmem_max=33554432
@@ -38,7 +40,6 @@ jobs:
           sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
           sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
           sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
-          sysctl net.ipv4.tcp_congestion_control
           sudo apt-get update
           sudo apt-get install -y aria2 ffmpeg
 
@@ -55,81 +56,104 @@ jobs:
               --summary-interval=0 --console-log-level=warn \
               -d audio -o raw.bin "$AUDIO_URL"; then
             echo "aria2c succeeded"
-            ls -lh audio/raw.bin
-            ffmpeg -y -i audio/raw.bin $MAX -vn -ar 16000 -ac 1 audio/input.wav
+            ffmpeg -y -i audio/raw.bin $MAX -vn -ar 44100 -ac 2 audio/input.wav
           else
             echo "aria2c failed, ffmpeg direct"
-            ffmpeg -y -i "$AUDIO_URL" $MAX -vn -ar 16000 -ac 1 audio/input.wav
+            ffmpeg -y -i "$AUDIO_URL" $MAX -vn -ar 44100 -ac 2 audio/input.wav
           fi
 
           ls -lh audio/input.wav
           ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav
 
-      - name: Install Python libs (ALL — including telethon)
+      - name: Install Demucs + Telethon
         run: |
           pip install --upgrade pip
-          pip install "numpy<2" scipy soundfile librosa telethon cryptg
+          pip install demucs soundfile numpy scipy telethon cryptg
 
-      - name: Remove music (REPET + HPSS)
+      - name: Separate stems (Demucs htdemucs_6s)
+        run: |
+          echo "=== Running Demucs htdemucs_6s (this may take 5-15 min) ==="
+          cd audio
+          python -m demucs -n htdemucs_6s --two-stems=vocals input.wav -o stems/ 2>&1 || \
+          python -m demucs -n htdemucs_6s input.wav -o stems/ 2>&1
+          cd ..
+          echo "=== Output files ==="
+          find audio/stems -type f -name "*.wav" -exec ls -lh {} \;
+
+      - name: Recombine stems (strategy-based)
         run: |
           python - <<'EOF'
-          import numpy as np
-          import soundfile as sf
-          import librosa
-          import time
+          import os, numpy as np, soundfile as sf
+          from pathlib import Path
 
-          audio, sr = sf.read("audio/input.wav")
-          if audio.ndim > 1:
-              audio = audio.mean(axis=1)
-          duration = len(audio) / sr
-          print(f"Loaded: {duration:.1f}s @ {sr}Hz")
+          STRATEGY = os.environ["STRATEGY"]
+          print(f"Strategy: {STRATEGY}")
 
-          t0 = time.time()
-          y_harm, y_perc = librosa.effects.hpss(audio)
-          print(f"HPSS done in {time.time()-t0:.1f}s")
+          # Find stem files
+          stem_dir = None
+          for p in Path("audio/stems").rglob("*"):
+              if p.is_dir() and any((p / f"{s}.wav").exists() for s in ["vocals"]):
+                  stem_dir = p
+                  break
+          if stem_dir is None:
+              print("ERROR: no stems dir found")
+              raise SystemExit(1)
+          print(f"Stems: {stem_dir}")
 
-          t0 = time.time()
-          hop = 512
-          S = np.abs(librosa.stft(audio, n_fft=2048, hop_length=hop))
-          Sn = S / (np.linalg.norm(S, axis=0, keepdims=True) + 1e-8)
-          sim = Sn.T @ Sn
-          rep = sim.mean(axis=1)
-          rep_norm = (rep - rep.min()) / (rep.max() - rep.min() + 1e-8)
-          print(f"REPET done in {time.time()-t0:.1f}s")
+          def load(name):
+              p = stem_dir / f"{name}.wav"
+              if not p.exists():
+                  print(f"  missing: {name}")
+                  return None, None
+              a, sr = sf.read(str(p))
+              return a, sr
 
-          music_frame = rep_norm > 0.55
-          music_mask = np.zeros(len(audio), dtype=bool)
-          for i, is_music in enumerate(music_frame):
-              if is_music:
-                  s = i * hop
-                  e = min(s + hop, len(audio))
-                  music_mask[s:e] = True
+          vocals, sr = load("vocals")
+          if vocals is None:
+              print("ERROR: no vocals stem")
+              raise SystemExit(1)
 
-          print(f"Music mask: {music_mask.mean()*100:.1f}%")
+          if STRATEGY == "vocals_only":
+              clean = vocals
+              print("Using: vocals only (dialogue only, no SFX)")
 
-          music_estimate = y_harm * music_mask
-          clean = audio - music_estimate * 0.85
+          elif STRATEGY == "vocals_sfx":
+              # Keep dialogue + drums + bass (SFX), drop music (other+guitar+piano)
+              parts = [vocals]
+              for stem in ["drums", "bass"]:
+                  a, _ = load(stem)
+                  if a is not None:
+                      parts.append(a)
+              clean = sum(parts)
+              print("Using: vocals + drums + bass (dialogue + SFX)")
 
+          elif STRATEGY == "vocals_sfx_plus":
+              # Keep everything except guitar+piano (clearly music)
+              parts = [vocals]
+              for stem in ["drums", "bass", "other"]:
+                  a, _ = load(stem)
+                  if a is not None:
+                      parts.append(a)
+              clean = sum(parts)
+              print("Using: vocals + drums + bass + other (max SFX)")
+
+          else:
+              print(f"Unknown strategy: {STRATEGY}")
+              raise SystemExit(1)
+
+          # Prevent clipping
           peak = np.max(np.abs(clean))
           if peak > 0.99:
               clean = clean / peak * 0.99
 
-          orig_rms = np.sqrt(np.mean(audio**2))
-          clean_rms = np.sqrt(np.mean(clean**2))
-          print(f"Original RMS: {orig_rms:.4f}")
-          print(f"Clean RMS   : {clean_rms:.4f}")
-          print(f"Removed     : {(1-clean_rms/(orig_rms+1e-9))*100:.1f}%")
-
           sf.write("output/clean.wav", clean, sr)
+          print(f"Saved output/clean.wav ({len(clean)/sr:.1f}s)")
           EOF
 
       - name: Encode to Opus 14kbps (Voice mode)
         run: |
           ffmpeg -y -i output/clean.wav \
-            -c:a libopus \
-            -b:a 14k \
-            -vbr on \
-            -compression_level 10 \
+            -c:a libopus -b:a 14k -vbr on -compression_level 10 \
             -application voip \
             -metadata title="Clean Audio" \
             "output/${OUTPUT_NAME}"
@@ -137,9 +161,6 @@ jobs:
           ls -lh "output/${OUTPUT_NAME}"
           ffprobe -v error -show_entries format=bit_rate,duration,size \
             -of default=nk=1:nw=1 "output/${OUTPUT_NAME}"
-
-      - name: Install Telethon (separate step)
-        run: pip install telethon cryptg
 
       - name: Upload to Telegram channel
         env:
@@ -194,13 +215,13 @@ jobs:
               t0 = time.time()
               fid = await upload_manual(client, out_file, workers=6)
               dur = time.time() - t0
-              print(f"Uploaded: {size/1024:.1f} KB in {dur:.1f}s ({size/1024/dur:.1f} KB/s)")
+              print(f"Uploaded: {size/1024:.1f} KB in {dur:.1f}s")
 
               caption = (
                   f"🎵 {os.environ['OUTPUT_NAME']}\n"
                   f"📦 {size/1024:.1f} KB\n"
-                  f"🎧 Opus 14kbps (voice-optimized)\n"
-                  f"✂️ Music removed (REPET + HPSS)"
+                  f"🎧 Opus 14kbps voice-optimized\n"
+                  f"🤖 Demucs htdemucs_6s ({os.environ['STRATEGY']})"
               )
               await client.send_file(channel, fid, caption=caption)
               print("✅ Sent to channel")
@@ -213,5 +234,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: clean-opus-result
+          name: clean-opus-demucs
           path: output/
