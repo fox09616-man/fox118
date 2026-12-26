@@ -1,242 +1,228 @@
-name: Audio Layer Detection Benchmark
+name: Series Clean + Opus14 + TG Upload
 
 on:
   workflow_dispatch:
     inputs:
       audio_url:
-        description: 'Direct audio URL (MP3/WAV/M4A)'
+        description: 'Direct audio/video URL'
         required: true
         type: string
+      output_name:
+        description: 'Output filename (e.g. ep149_clean_14k.opus)'
+        default: 'series_clean_14k.opus'
+        type: string
       max_seconds:
-        description: 'Max audio seconds (default 120)'
-        default: '120'
+        description: 'Max seconds (0 = full)'
+        default: '0'
         type: string
 
 env:
   AUDIO_URL: ${{ inputs.audio_url }}
+  OUTPUT_NAME: ${{ inputs.output_name }}
   MAX_SECONDS: ${{ inputs.max_seconds }}
 
 jobs:
-  benchmark:
+  process:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install ffmpeg
-        run: sudo apt-get install -y ffmpeg
-
-      - name: Download audio (first N seconds, mono 16kHz)
+      - name: Enable BBR + install tools
         run: |
-          mkdir -p audio
-          ffmpeg -y -i "$AUDIO_URL" -t ${MAX_SECONDS} -vn -ar 16000 -ac 1 audio/input.wav
-          ls -lh audio/
-          ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+          sudo sysctl -w net.core.rmem_max=33554432
+          sudo sysctl -w net.core.wmem_max=33554432
+          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
+          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
+          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
+          sysctl net.ipv4.tcp_congestion_control
+          sudo apt-get update
+          sudo apt-get install -y aria2 ffmpeg
 
-      - name: Install core
-        run: pip install --upgrade pip numpy scipy soundfile librosa
+      - name: Download audio (aria2c accelerated)
+        run: |
+          mkdir -p audio output
+          if [ "$MAX_SECONDS" = "0" ]; then
+            MAX=""
+          else
+            MAX="-t $MAX_SECONDS"
+          fi
+          
+          # Try aria2c first (accelerated), fallback to ffmpeg
+          if aria2c -x16 -s16 -k1M --file-allocation=none \
+              --summary-interval=0 --console-log-level=warn \
+              -d audio -o raw.bin "$AUDIO_URL" 2>&1; then
+            echo "aria2c download succeeded"
+            ls -lh audio/raw.bin
+            ffmpeg -y -i audio/raw.bin $MAX -vn -ar 16000 -ac 1 audio/input.wav
+          else
+            echo "aria2c failed, using ffmpeg direct"
+            ffmpeg -y -i "$AUDIO_URL" $MAX -vn -ar 16000 -ac 1 audio/input.wav
+          fi
+          
+          ls -lh audio/input.wav
+          DUR=$(ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav)
+          echo "Duration: ${DUR}s"
 
-      - name: Install Silero VAD
-        continue-on-error: true
-        run: pip install silero-vad
+      - name: Install processing libs
+        run: |
+          pip install --upgrade pip
+          pip install "numpy<2" scipy soundfile librosa
 
-      - name: Install Whisper
-        continue-on-error: true
-        run: pip install openai-whisper
-
-      - name: Install YAMNet
-        continue-on-error: true
-        run: pip install tensorflow tensorflow-hub
-
-      - name: Install CLAP
-        continue-on-error: true
-        run: pip install laion-clap
-
-      - name: Run all detectors
+      - name: Remove music (REPET + HPSS)
         run: |
           python - <<'EOF'
-          import time, json, os
           import numpy as np
           import soundfile as sf
+          import librosa
+          import time
 
           audio, sr = sf.read("audio/input.wav")
           if audio.ndim > 1:
               audio = audio.mean(axis=1)
-          duration_s = len(audio) / sr
-          print(f"Audio: {duration_s:.1f}s @ {sr}Hz\n")
+          duration = len(audio) / sr
+          print(f"Loaded: {duration:.1f}s @ {sr}Hz")
 
-          results = {}
+          t0 = time.time()
+          # ===== 1) HPSS: harmonic (music+vocal) vs percussive (sfx) =====
+          y_harm, y_perc = librosa.effects.hpss(audio)
+          print(f"HPSS done in {time.time()-t0:.1f}s")
 
-          def measure(name, fn):
-              print(f"=== {name} ===")
-              t0 = time.perf_counter()
-              try:
-                  out = fn()
-                  dt = time.perf_counter() - t0
-                  results[name] = {
-                      "time_s": round(dt, 2),
-                      "rt_factor": round(duration_s / dt, 1) if dt > 0 else 0,
-                      "output": out,
-                  }
-                  print(f"  {dt:.2f}s ({duration_s/dt:.1f}x realtime)")
-                  print(f"  {out}\n")
-              except Exception as e:
-                  results[name] = {"error": f"{type(e).__name__}: {e}"}
-                  print(f"  FAILED: {e}\n")
+          # ===== 2) REPET: find repetitive (music) regions =====
+          t0 = time.time()
+          hop = 512
+          S = np.abs(librosa.stft(audio, n_fft=2048, hop_length=hop))
+          Sn = S / (np.linalg.norm(S, axis=0, keepdims=True) + 1e-8)
+          sim = Sn.T @ Sn
+          rep = sim.mean(axis=1)
+          rep_norm = (rep - rep.min()) / (rep.max() - rep.min() + 1e-8)
+          print(f"REPET done in {time.time()-t0:.1f}s")
 
-          # ============================================================
-          # 1) Speech detection
-          # ============================================================
+          # ===== 3) Music mask = repetitive regions =====
+          # Threshold: 0.55 (tuned - music is repetitive, dialogue is not)
+          music_frame = rep_norm > 0.55
+          music_mask = np.zeros(len(audio), dtype=bool)
+          for i, is_music in enumerate(music_frame):
+              if is_music:
+                  s = i * hop
+                  e = min(s + hop, len(audio))
+                  music_mask[s:e] = True
 
-          def silero_vad():
-              import torch
-              from silero_vad import load_silero_vad, get_speech_timestamps
-              model = load_silero_vad()
-              wav = torch.tensor(audio, dtype=torch.float32)
-              ts = get_speech_timestamps(wav, model, sampling_rate=sr, return_seconds=True)
-              sec = sum(t["end"] - t["start"] for t in ts)
-              return {
-                  "segments": len(ts),
-                  "speech_s": round(sec, 1),
-                  "speech_pct": round(100 * sec / duration_s, 1),
-              }
-          measure("silero_vad", silero_vad)
+          mask_pct = music_mask.mean() * 100
+          print(f"Music mask: {mask_pct:.1f}% of audio")
 
-          def whisper_tiny():
-              import whisper
-              model = whisper.load_model("tiny")
-              r = model.transcribe("audio/input.wav", fp16=False)
-              segs = r["segments"]
-              sec = sum(s["end"] - s["start"] for s in segs)
-              return {
-                  "segments": len(segs),
-                  "speech_s": round(sec, 1),
-                  "speech_pct": round(100 * sec / duration_s, 1),
-                  "text_preview": r["text"][:120],
-              }
-          measure("whisper_tiny", whisper_tiny)
+          # ===== 4) Remove harmonic music in repetitive regions =====
+          # Speech is harmonic too, but NOT repetitive
+          # So we only remove harmonic WHERE it's repetitive
+          music_estimate = y_harm * music_mask
+          clean = audio - music_estimate * 0.85  # 0.85 = leave a bit of harmonic for safety
 
-          # ============================================================
-          # 2) Music detection (3 methods)
-          # ============================================================
+          # Prevent clipping
+          peak = np.max(np.abs(clean))
+          if peak > 0.99:
+              clean = clean / peak * 0.99
 
-          def yamnet():
-              import tensorflow_hub as hub
-              model = hub.load("https://tfhub.dev/google/yamnet/1")
-              scores, _, _ = model(audio.astype(np.float32))
-              scores = scores.numpy()  # (frames, 521) — frame ~0.48s
-              MUSIC_IDX = 137      # AudioSet "Music"
-              SPEECH_IDX = 0       # AudioSet "Speech"
-              music_pct = 100 * float(scores[:, MUSIC_IDX].mean())
-              speech_pct = 100 * float(scores[:, SPEECH_IDX].mean())
-              top = np.argsort(scores.mean(axis=0))[-5:][::-1].tolist()
-              return {
-                  "frames": len(scores),
-                  "music_pct": round(music_pct, 1),
-                  "speech_pct": round(speech_pct, 1),
-                  "top5_class_idx": top,
-              }
-          measure("yamnet", yamnet)
+          orig_rms = np.sqrt(np.mean(audio**2))
+          clean_rms = np.sqrt(np.mean(clean**2))
+          removed_pct = (1 - clean_rms / (orig_rms + 1e-9)) * 100
 
-          def hpss():
-              import librosa
-              yh, yp = librosa.effects.hpss(audio)
-              rms = float(np.sqrt(np.mean(audio**2)) + 1e-9)
-              return {
-                  "harmonic_pct": round(100 * float(np.sqrt(np.mean(yh**2))) / rms, 1),
-                  "percussive_pct": round(100 * float(np.sqrt(np.mean(yp**2))) / rms, 1),
-              }
-          measure("hpss", hpss)
-
-          def repet_simple():
-              import librosa
-              S = np.abs(librosa.stft(audio, n_fft=2048, hop_length=512))
-              Sn = S / (np.linalg.norm(S, axis=0, keepdims=True) + 1e-8)
-              sim = Sn.T @ Sn
-              rep = sim.mean(axis=1)
-              rep = (rep - rep.min()) / (rep.max() - rep.min() + 1e-8)
-              return {
-                  "frames": len(rep),
-                  "high_repeat_pct": round(100 * float((rep > 0.7).mean()), 1),
-              }
-          measure("repet_simple", repet_simple)
-
-          # ============================================================
-          # 3) Semantic classification (text-audio)
-          # ============================================================
-
-          def clap():
-              import laion_clap
-              model = laion_clap.CLAP_Module(enable_fusion=False)
-              model.load_ckpt()
-              # CLAP expects 48kHz mono
-              if sr != 48000:
-                  import librosa
-                  a48 = librosa.resample(audio.astype(np.float32), orig_sr=sr, target_sr=48000)
-              else:
-                  a48 = audio.astype(np.float32)
-              emb = model.get_audio_embedding_from_data(
-                  x=a48.reshape(1, -1), use_tensor=False
-              )
-              texts = ["music", "speech", "sound effect", "silence", "ambient noise"]
-              temb = model.get_text_embedding(texts, use_tensor=False)
-              sims = (temb @ emb.T).flatten()
-              return {t: round(float(s), 3) for t, s in zip(texts, sims)}
-          measure("clap", clap)
-
-          # ============================================================
-          # Summary
-          # ============================================================
-
-          print("=" * 70)
-          print("  SUMMARY — SPEECH")
-          print("=" * 70)
-          for k in ("silero_vad", "whisper_tiny", "yamnet"):
-              if k in results and "output" in results[k]:
-                  o = results[k]["output"]
-                  print(f"  {k:<14} {results[k]['time_s']:>6.2f}s  speech%={o.get('speech_pct')}")
-
-          print()
-          print("=" * 70)
-          print("  SUMMARY — MUSIC")
-          print("=" * 70)
-          for k in ("yamnet", "hpss", "repet_simple", "clap"):
-              if k in results and "output" in results[k]:
-                  o = results[k]["output"]
-                  music_key = next((kk for kk in ("music_pct", "harmonic_pct",
-                                                  "high_repeat_pct") if kk in o), None)
-                  if music_key:
-                      print(f"  {k:<14} {results[k]['time_s']:>6.2f}s  {music_key}={o[music_key]}")
-                  elif "music" in o:
-                      print(f"  {k:<14} {results[k]['time_s']:>6.2f}s  clap[music]={o['music']}")
-
-          print()
-          print("=" * 70)
-          print("  TOTAL TIME")
-          print("=" * 70)
-          total = sum(r.get("time_s", 0) for r in results.values())
-          print(f"  sum of all tools: {total:.2f}s")
-          print(f"  audio duration  : {duration_s:.1f}s")
-          print(f"  combined factor : {duration_s/total:.1f}x realtime")
-
-          # Save JSON
-          with open("results.json", "w") as f:
-              json.dump({
-                  "audio_duration_s": round(duration_s, 1),
-                  "sr": sr,
-                  "results": results,
-              }, f, indent=2, ensure_ascii=False)
-
-          print("\nSaved results.json")
+          sf.write("output/clean.wav", clean, sr)
+          print(f"Original RMS: {orig_rms:.4f}")
+          print(f"Clean RMS   : {clean_rms:.4f}")
+          print(f"Removed     : {removed_pct:.1f}%")
           EOF
 
-      - name: Upload results
+      - name: Encode to Opus 14kbps (Voice mode)
+        run: |
+          ffmpeg -y -i output/clean.wav \
+            -c:a libopus \
+            -b:a 14k \
+            -vbr on \
+            -compression_level 10 \
+            -application voip \
+            -metadata title="Clean ${OUTPUT_NAME}" \
+            -metadata comment="Music removed + Opus 14k voice mode" \
+            "output/${OUTPUT_NAME}"
+          
+          ls -lh "output/${OUTPUT_NAME}"
+          echo "=== Opus info ==="
+          ffprobe -v error -show_entries format=bit_rate,duration,size \
+            -of default=nk=1:nw=1 "output/${OUTPUT_NAME}"
+
+      - name: Upload to Telegram channel (BBR + parallel)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
+        run: |
+          python - <<'EOF'
+          import asyncio, os, random, time
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.tl.functions.upload import SaveBigFilePartRequest
+          from telethon.tl.types import InputFileBig
+
+          async def upload_manual(client, path, workers=6, part_size_kb=512):
+              size = os.path.getsize(path)
+              part_size = part_size_kb * 1024
+              parts_total = (size + part_size - 1) // part_size
+              file_id = random.getrandbits(63)
+              sem = asyncio.Semaphore(workers)
+              with open(path, "rb") as f:
+                  content = f.read()
+              async def part(idx):
+                  s = idx * part_size
+                  e = min(s + part_size, size)
+                  async with sem:
+                      await client(SaveBigFilePartRequest(
+                          file_id=file_id, file_part=idx,
+                          file_total_parts=parts_total, bytes=content[s:e],
+                      ))
+              await asyncio.gather(*[part(i) for i in range(parts_total)])
+              return InputFileBig(id=file_id, parts=parts_total, name=os.path.basename(path))
+
+          async def main():
+              out_file = f"output/{os.environ['OUTPUT_NAME']}"
+              size = os.path.getsize(out_file)
+              print(f"Uploading: {out_file} ({size/1024:.1f} KB)")
+
+              client = TelegramClient(
+                  StringSession(os.environ["TG_SESSION"].strip()),
+                  int(os.environ["TG_API_ID"]),
+                  os.environ["TG_API_HASH"],
+              )
+              await client.connect()
+              me = await client.get_me()
+              print(f"Logged in: {me.first_name} (id={me.id})")
+
+              channel = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
+              print(f"Channel: {channel.title}")
+
+              t0 = time.time()
+              fid = await upload_manual(client, out_file, workers=6)
+              dur = time.time() - t0
+              print(f"Uploaded: {size/1024:.1f} KB in {dur:.1f}s ({size/1024/dur:.1f} KB/s)")
+
+              caption = (
+                  f"🎵 {os.environ['OUTPUT_NAME']}\n"
+                  f"📦 {size/1024:.1f} KB\n"
+                  f"🎧 Opus 14kbps voice-optimized\n"
+                  f"✂️ Music removed (REPET + HPSS)"
+              )
+              await client.send_file(channel, fid, caption=caption)
+              print("✅ Sent to channel")
+              await client.disconnect()
+
+          asyncio.run(main())
+          EOF
+
+      - name: Upload artifact (backup)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: audio-benchmark-results
-          path: |
-            results.json
-            audio/input.wav
+          name: clean-opus-result
+          path: output/
