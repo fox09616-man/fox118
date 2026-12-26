@@ -1,171 +1,242 @@
-name: TG Upload Benchmark
+name: Audio Layer Detection Benchmark
 
 on:
   workflow_dispatch:
     inputs:
-      test_size_mb:
-        description: 'Test file size in MB'
-        default: '50'
+      audio_url:
+        description: 'Direct audio URL (MP3/WAV/M4A)'
+        required: true
+        type: string
+      max_seconds:
+        description: 'Max audio seconds (default 120)'
+        default: '120'
         type: string
 
 env:
-  TG_API_ID: ${{ secrets.TG_API_ID }}
-  TG_API_HASH: ${{ secrets.TG_API_HASH }}
-  TG_SESSION: ${{ secrets.TG_SESSION }}
-  TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
-  TEST_SIZE_MB: ${{ inputs.test_size_mb }}
+  AUDIO_URL: ${{ inputs.audio_url }}
+  MAX_SECONDS: ${{ inputs.max_seconds }}
 
 jobs:
   benchmark:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install deps
-        run: |
-          pip install --upgrade pip
-          pip install telethon cryptg
+      - name: Install ffmpeg
+        run: sudo apt-get install -y ffmpeg
 
-      - name: Enable BBR
+      - name: Download audio (first N seconds, mono 16kHz)
         run: |
-          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
-          sudo sysctl -w net.core.rmem_max=33554432
-          sudo sysctl -w net.core.wmem_max=33554432
-          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
-          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
-          sudo sysctl -w net.ipv4.tcp_slow_start_after_idle=0
-          sysctl net.ipv4.tcp_congestion_control
+          mkdir -p audio
+          ffmpeg -y -i "$AUDIO_URL" -t ${MAX_SECONDS} -vn -ar 16000 -ac 1 audio/input.wav
+          ls -lh audio/
+          ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav
 
-      - name: Run benchmark
+      - name: Install core
+        run: pip install --upgrade pip numpy scipy soundfile librosa
+
+      - name: Install Silero VAD
+        continue-on-error: true
+        run: pip install silero-vad
+
+      - name: Install Whisper
+        continue-on-error: true
+        run: pip install openai-whisper
+
+      - name: Install YAMNet
+        continue-on-error: true
+        run: pip install tensorflow tensorflow-hub
+
+      - name: Install CLAP
+        continue-on-error: true
+        run: pip install laion-clap
+
+      - name: Run all detectors
         run: |
           python - <<'EOF'
-          import asyncio, os, random, subprocess, time
-          from telethon import TelegramClient
-          from telethon.sessions import StringSession
-          from telethon.tl.functions.upload import SaveBigFilePartRequest
-          from telethon.tl.types import InputFileBig
+          import time, json, os
+          import numpy as np
+          import soundfile as sf
 
-          TEST_SIZE_MB = int(os.environ.get("TEST_SIZE_MB", "50"))
+          audio, sr = sf.read("audio/input.wav")
+          if audio.ndim > 1:
+              audio = audio.mean(axis=1)
+          duration_s = len(audio) / sr
+          print(f"Audio: {duration_s:.1f}s @ {sr}Hz\n")
 
-          async def upload_manual(client, path, workers, part_size_kb=512):
-              size = os.path.getsize(path)
-              part_size = part_size_kb * 1024
-              parts_total = (size + part_size - 1) // part_size
-              file_id = random.getrandbits(63)
-              sem = asyncio.Semaphore(workers)
-              with open(path, "rb") as f:
-                  content = f.read()
-              async def part(idx):
-                  s = idx * part_size
-                  e = min(s + part_size, size)
-                  async with sem:
-                      await client(SaveBigFilePartRequest(
-                          file_id=file_id, file_part=idx,
-                          file_total_parts=parts_total, bytes=content[s:e],
-                      ))
-              await asyncio.gather(*[part(i) for i in range(parts_total)])
-              return InputFileBig(id=file_id, parts=parts_total, name=os.path.basename(path))
+          results = {}
 
-          async def main():
-              r = subprocess.run(["sysctl", "net.ipv4.tcp_congestion_control"],
-                                 capture_output=True, text=True)
-              print("==========================================")
-              print("  TCP CHECK")
-              print("==========================================")
-              print(r.stdout.strip())
-              if "bbr" in r.stdout:
-                  print(">>> BBR CONFIRMED")
-              else:
-                  print(">>> WARNING: BBR NOT ENABLED")
-              print()
-
-              client = TelegramClient(
-                  StringSession(os.environ["TG_SESSION"].strip()),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"],
-              )
-              await client.connect()
-              me = await client.get_me()
-              print(f"Logged in: {me.first_name} (id={me.id})")
-              print(f"Session DC: {client.session.dc_id}")
-
-              channel = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
-              print(f"Channel: {channel.title} (id={channel.id})")
-
-              test_file = f"test_{TEST_SIZE_MB}mb.bin"
-              with open(test_file, "wb") as f:
-                  f.write(os.urandom(TEST_SIZE_MB * 1024 * 1024))
-              size = os.path.getsize(test_file)
-              print(f"Test file: {size} bytes ({size/1048576:.1f} MB)\n")
-
-              results = []
-
-              async def run(name, coro):
-                  t0 = time.perf_counter()
-                  try:
-                      await coro
-                      dur = time.perf_counter() - t0
-                      speed = size / dur / 1048576
-                      print(f"  [{name}]  {speed:6.2f} MB/s  ({dur:6.2f}s)", flush=True)
-                      results.append((name, speed, dur, "ok"))
-                  except Exception as e:
-                      print(f"  [{name}]  FAILED: {type(e).__name__}: {e}", flush=True)
-                      results.append((name, 0, 0, f"err-{type(e).__name__}"))
-                  await asyncio.sleep(3)
-
-              print("=== 1) send_file part=512KB ===")
-              await run("send_p512", client.send_file(channel, test_file, part_size_kb=512))
-
-              print("=== 2) send_file part=256KB ===")
-              await run("send_p256", client.send_file(channel, test_file, part_size_kb=256))
-
-              print("=== 3) send_file part=128KB ===")
-              await run("send_p128", client.send_file(channel, test_file, part_size_kb=128))
-
-              print("=== 4) manual w2 + send ===")
-              async def m_w2():
-                  fid = await upload_manual(client, test_file, 2)
-                  return await client.send_file(channel, fid)
-              await run("manual_w2", m_w2())
-
-              print("=== 5) manual w4 + send ===")
-              async def m_w4():
-                  fid = await upload_manual(client, test_file, 4)
-                  return await client.send_file(channel, fid)
-              await run("manual_w4", m_w4())
-
-              print("=== 6) manual w6 + send ===")
-              async def m_w6():
-                  fid = await upload_manual(client, test_file, 6)
-                  return await client.send_file(channel, fid)
-              await run("manual_w6", m_w6())
-
-              print("=== 7) manual w8 + send ===")
-              async def m_w8():
-                  fid = await upload_manual(client, test_file, 8)
-                  return await client.send_file(channel, fid)
-              await run("manual_w8", m_w8())
-
-              print()
-              print("=" * 60)
-              print("  RESULTS")
-              print("=" * 60)
-              for name, speed, dur, status in results:
-                  print(f"  {name:<14} {speed:6.2f} MB/s   {dur:6.2f}s   {status}")
-
-              ok = [r for r in results if r[3] == "ok"]
-              if ok:
-                  best = max(ok, key=lambda r: r[1])
-                  print(f"\n  >>> BEST: {best[0]} = {best[1]:.2f} MB/s")
-
+          def measure(name, fn):
+              print(f"=== {name} ===")
+              t0 = time.perf_counter()
               try:
-                  os.remove(test_file)
-              except:
-                  pass
+                  out = fn()
+                  dt = time.perf_counter() - t0
+                  results[name] = {
+                      "time_s": round(dt, 2),
+                      "rt_factor": round(duration_s / dt, 1) if dt > 0 else 0,
+                      "output": out,
+                  }
+                  print(f"  {dt:.2f}s ({duration_s/dt:.1f}x realtime)")
+                  print(f"  {out}\n")
+              except Exception as e:
+                  results[name] = {"error": f"{type(e).__name__}: {e}"}
+                  print(f"  FAILED: {e}\n")
 
-              await client.disconnect()
+          # ============================================================
+          # 1) Speech detection
+          # ============================================================
 
-          asyncio.run(main())
+          def silero_vad():
+              import torch
+              from silero_vad import load_silero_vad, get_speech_timestamps
+              model = load_silero_vad()
+              wav = torch.tensor(audio, dtype=torch.float32)
+              ts = get_speech_timestamps(wav, model, sampling_rate=sr, return_seconds=True)
+              sec = sum(t["end"] - t["start"] for t in ts)
+              return {
+                  "segments": len(ts),
+                  "speech_s": round(sec, 1),
+                  "speech_pct": round(100 * sec / duration_s, 1),
+              }
+          measure("silero_vad", silero_vad)
+
+          def whisper_tiny():
+              import whisper
+              model = whisper.load_model("tiny")
+              r = model.transcribe("audio/input.wav", fp16=False)
+              segs = r["segments"]
+              sec = sum(s["end"] - s["start"] for s in segs)
+              return {
+                  "segments": len(segs),
+                  "speech_s": round(sec, 1),
+                  "speech_pct": round(100 * sec / duration_s, 1),
+                  "text_preview": r["text"][:120],
+              }
+          measure("whisper_tiny", whisper_tiny)
+
+          # ============================================================
+          # 2) Music detection (3 methods)
+          # ============================================================
+
+          def yamnet():
+              import tensorflow_hub as hub
+              model = hub.load("https://tfhub.dev/google/yamnet/1")
+              scores, _, _ = model(audio.astype(np.float32))
+              scores = scores.numpy()  # (frames, 521) — frame ~0.48s
+              MUSIC_IDX = 137      # AudioSet "Music"
+              SPEECH_IDX = 0       # AudioSet "Speech"
+              music_pct = 100 * float(scores[:, MUSIC_IDX].mean())
+              speech_pct = 100 * float(scores[:, SPEECH_IDX].mean())
+              top = np.argsort(scores.mean(axis=0))[-5:][::-1].tolist()
+              return {
+                  "frames": len(scores),
+                  "music_pct": round(music_pct, 1),
+                  "speech_pct": round(speech_pct, 1),
+                  "top5_class_idx": top,
+              }
+          measure("yamnet", yamnet)
+
+          def hpss():
+              import librosa
+              yh, yp = librosa.effects.hpss(audio)
+              rms = float(np.sqrt(np.mean(audio**2)) + 1e-9)
+              return {
+                  "harmonic_pct": round(100 * float(np.sqrt(np.mean(yh**2))) / rms, 1),
+                  "percussive_pct": round(100 * float(np.sqrt(np.mean(yp**2))) / rms, 1),
+              }
+          measure("hpss", hpss)
+
+          def repet_simple():
+              import librosa
+              S = np.abs(librosa.stft(audio, n_fft=2048, hop_length=512))
+              Sn = S / (np.linalg.norm(S, axis=0, keepdims=True) + 1e-8)
+              sim = Sn.T @ Sn
+              rep = sim.mean(axis=1)
+              rep = (rep - rep.min()) / (rep.max() - rep.min() + 1e-8)
+              return {
+                  "frames": len(rep),
+                  "high_repeat_pct": round(100 * float((rep > 0.7).mean()), 1),
+              }
+          measure("repet_simple", repet_simple)
+
+          # ============================================================
+          # 3) Semantic classification (text-audio)
+          # ============================================================
+
+          def clap():
+              import laion_clap
+              model = laion_clap.CLAP_Module(enable_fusion=False)
+              model.load_ckpt()
+              # CLAP expects 48kHz mono
+              if sr != 48000:
+                  import librosa
+                  a48 = librosa.resample(audio.astype(np.float32), orig_sr=sr, target_sr=48000)
+              else:
+                  a48 = audio.astype(np.float32)
+              emb = model.get_audio_embedding_from_data(
+                  x=a48.reshape(1, -1), use_tensor=False
+              )
+              texts = ["music", "speech", "sound effect", "silence", "ambient noise"]
+              temb = model.get_text_embedding(texts, use_tensor=False)
+              sims = (temb @ emb.T).flatten()
+              return {t: round(float(s), 3) for t, s in zip(texts, sims)}
+          measure("clap", clap)
+
+          # ============================================================
+          # Summary
+          # ============================================================
+
+          print("=" * 70)
+          print("  SUMMARY — SPEECH")
+          print("=" * 70)
+          for k in ("silero_vad", "whisper_tiny", "yamnet"):
+              if k in results and "output" in results[k]:
+                  o = results[k]["output"]
+                  print(f"  {k:<14} {results[k]['time_s']:>6.2f}s  speech%={o.get('speech_pct')}")
+
+          print()
+          print("=" * 70)
+          print("  SUMMARY — MUSIC")
+          print("=" * 70)
+          for k in ("yamnet", "hpss", "repet_simple", "clap"):
+              if k in results and "output" in results[k]:
+                  o = results[k]["output"]
+                  music_key = next((kk for kk in ("music_pct", "harmonic_pct",
+                                                  "high_repeat_pct") if kk in o), None)
+                  if music_key:
+                      print(f"  {k:<14} {results[k]['time_s']:>6.2f}s  {music_key}={o[music_key]}")
+                  elif "music" in o:
+                      print(f"  {k:<14} {results[k]['time_s']:>6.2f}s  clap[music]={o['music']}")
+
+          print()
+          print("=" * 70)
+          print("  TOTAL TIME")
+          print("=" * 70)
+          total = sum(r.get("time_s", 0) for r in results.values())
+          print(f"  sum of all tools: {total:.2f}s")
+          print(f"  audio duration  : {duration_s:.1f}s")
+          print(f"  combined factor : {duration_s/total:.1f}x realtime")
+
+          # Save JSON
+          with open("results.json", "w") as f:
+              json.dump({
+                  "audio_duration_s": round(duration_s, 1),
+                  "sr": sr,
+                  "results": results,
+              }, f, indent=2, ensure_ascii=False)
+
+          print("\nSaved results.json")
           EOF
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-benchmark-results
+          path: |
+            results.json
+            audio/input.wav
