@@ -1,162 +1,291 @@
-name: UVR5 Roformer Clean + Opus14 + TG
+name: UVR Two-Path (Dialogue + SFX) + Opus14 + TG
 
 on:
   workflow_dispatch:
     inputs:
-      audio_url:
-        required: true
-      output_name:
-        default: 'clean_14k.opus'
-      max_seconds:
-        default: '0'
-      model:
-        description: 'Preferred model (will fallback if not found)'
-        default: 'vocals_mel_band_roformer.ckpt'
-      also_demucs_ney:
-        description: 'Try to remove ney by Demucs 6-stem on vocals?'
-        default: 'false'
-        type: string
+      audio_url: { required: true, type: string }
+      base_name: { default: 'series', type: string }
+      max_seconds: { default: '0' }
+      vad_agg: { default: '2', description: '0-3 for webrtcVAD' }
+      dfn: { default: 'true', description: 'DeepFilterNet denoise' }
+      sfx_music_thresh: { default: '0.5', description: 'Drop SFX frames where Music prob > thresh' }
+      add_combined: { default: 'true' }
 
 env:
   AUDIO_URL: ${{ inputs.audio_url }}
-  OUTPUT_NAME: ${{ inputs.output_name }}
+  BASE: ${{ inputs.base_name }}
   MAX_SECONDS: ${{ inputs.max_seconds }}
-  MODEL: ${{ inputs.model }}
-  ALSO_DEMUCS: ${{ inputs.also_demucs_ney }}
+  VAD_AGG: ${{ inputs.vad_agg }}
+  DFN: ${{ inputs.dfn }}
+  SFX_THRESH: ${{ inputs.sfx_music_thresh }}
+  ADD_COMBINED: ${{ inputs.add_combined }}
 
 jobs:
   process:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
+        with: { python-version: '3.10' }
 
-      - name: Enable BBR + tools
+      - name: BBR + tools
         run: |
           sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
-          sudo sysctl -w net.core.rmem_max=33554432
-          sudo sysctl -w net.core.wmem_max=33554432
-          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432"
-          sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 33554432"
           sudo apt-get update && sudo apt-get install -y aria2 ffmpeg
 
       - name: Download audio
         run: |
           mkdir -p audio output
           MAX=""; [ "$MAX_SECONDS" != "0" ] && MAX="-t $MAX_SECONDS"
-          aria2c -x16 -s16 -k1M --file-allocation=none \
-            --summary-interval=0 --console-log-level=warn \
-            -d audio -o raw.bin "$AUDIO_URL" || \
+          aria2c -x16 -s16 -k1M --file-allocation=none -d audio -o raw.bin "$AUDIO_URL" || \
             curl -L -o audio/raw.bin "$AUDIO_URL"
           ffmpeg -y -i audio/raw.bin $MAX -vn -ar 44100 -ac 2 audio/input.wav
           ls -lh audio/input.wav
+          ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 audio/input.wav
 
-      - name: Install audio-separator
+      - name: Install libs (numpy<2 for TF compat)
         run: |
           pip install --upgrade pip
-          pip install "audio-separator[cpu]" soundfile numpy scipy telethon cryptg
+          pip install "numpy<2.0"
+          pip install "audio-separator[cpu]" deepfilternet webrtcvad-wheels
+          pip install tensorflow-cpu tensorflow-hub
+          pip install soundfile librosa telethon cryptg
 
-      - name: List available models
-        continue-on-error: true
+      - name: UVR separation (vocals | instrumental)
         run: |
-          echo "=== AVAILABLE MODELS ==="
-          audio-separator --list_models 2>&1 | tee /tmp/models.txt | head -200 || true
-          echo "=== roformer models ==="
-          grep -i roformer /tmp/models.txt || true
-          echo "=== mdx models ==="
-          grep -i mdx /tmp/models.txt || true
-
-      - name: Run separation (with fallback)
-        run: |
-          echo "=== Preferred: $MODEL ==="
-          FALLBACKS="vocals_mel_band_roformer.ckpt mel_band_roformer_kim_ft_unwa.ckpt model_bs_roformer_ep_317_sdr_12.9755.ckpt model_bs_roformer_ep_368_sdr_12.9628.ckpt UVR-MDX-NET-Inst_HQ_3.onnx UVR-MDX-NET-Voc_FT.onnx"
-
+          FALLBACKS="vocals_mel_band_roformer.ckpt mel_band_roformer_kim_ft_unwa.ckpt model_bs_roformer_ep_317_sdr_12.9755.ckpt UVR-MDX-NET-Inst_HQ_3.onnx"
           WORKED=""
-          for M in "$MODEL" $FALLBACKS; do
-            echo ">>> Trying: $M"
-            if audio-separator audio/input.wav \
-                --model_filename "$M" \
-                --output_dir output/ \
-                --output_format WAV 2>&1 | tee /tmp/sep.log; then
-              if ls output/*.wav >/dev/null 2>&1; then
-                WORKED="$M"
-                echo ">>> SUCCESS with $M"
-                break
-              fi
+          for M in $FALLBACKS; do
+            echo ">>> Trying $M"
+            if audio-separator audio/input.wav --model_filename "$M" \
+                --output_dir output/uvr/ --output_format WAV 2>&1; then
+              if ls output/uvr/*.wav >/dev/null 2>&1; then WORKED="$M"; break; fi
             fi
-            echo ">>> FAILED with $M"
-            rm -f output/*.wav
+            rm -f output/uvr/*.wav
           done
-
-          if [ -z "$WORKED" ]; then
-            echo "ERROR: all models failed"
-            exit 1
-          fi
+          [ -z "$WORKED" ] && exit 1
           echo "USED_MODEL=$WORKED" >> $GITHUB_ENV
-          ls -lh output/
+          ls -lh output/uvr/
 
-      - name: Locate vocals stem
-        id: stem
+      - name: Locate stems
+        id: loc
         run: |
-          find output -type f -name "*.wav" | sort
-          VOC=$(find output -type f -iname "*vocals*.wav" | head -1)
-          if [ -z "$VOC" ]; then
-            VOC=$(find output -type f -name "*.wav" | sort | head -1)
-          fi
-          echo "Selected: $VOC"
-          echo "voc_path=$VOC" >> $GITHUB_OUTPUT
+          VOC=$(find output/uvr -iname "*vocals*.wav" | head -1)
+          INS=$(find output/uvr -iname "*instrumental*.wav" | head -1)
+          echo "voc=$VOC" >> $GITHUB_OUTPUT
+          echo "ins=$INS" >> $GITHUB_OUTPUT
+          echo "VOC=$VOC"
+          echo "INS=$INS"
 
-      - name: Optional — Demucs 6-stem on vocals
-        if: env.ALSO_DEMUCS == 'true'
+      - name: Dialogue path — DFN + VAD-gate
+        env: { VOC: "${{ steps.loc.outputs.voc }}" }
         run: |
-          pip install demucs
-          VOC="${{ steps.stem.outputs.voc_path }}"
-          mkdir -p output/demucs_pass
-          python -m demucs -n htdemucs_6s "$VOC" -o output/demucs_pass/ 2>&1
-          find output/demucs_pass -name "*.wav" -exec ls -lh {} \;
+          python - <<'PYEOF'
+          import os, numpy as np, soundfile as sf, webrtcvad, librosa
+          from scipy.ndimage import uniform_filter1d
+          from pathlib import Path
 
+          VAD_AGG = int(os.environ.get("VAD_AGG", "2"))
+          DFN = os.environ.get("DFN", "true") == "true"
+          sr_target = 44100
+
+          src = os.environ["VOC"]
+          print(f"Loading: {src}")
+          voc, sr = sf.read(src)
+          if voc.ndim > 1: voc = voc.mean(axis=1)
+          print(f"  {len(voc)/sr:.1f}s @ {sr}Hz")
+
+          # DFN denoise
+          if DFN:
+              try:
+                  from df.enhance import enhance, init_df
+                  dfn_model, dfn_state, _ = init_df()
+                  if sr != 48000:
+                      voc_48k = librosa.resample(voc.astype(np.float32), orig_sr=sr, target_sr=48000)
+                  else:
+                      voc_48k = voc.astype(np.float32)
+                  import torch
+                  t = torch.from_numpy(voc_48k).unsqueeze(0)
+                  enh = enhance(dfn_model, dfn_state, t).squeeze(0).numpy()
+                  # resample back to sr
+                  if sr != 48000:
+                      voc_clean = librosa.resample(enh, orig_sr=48000, target_sr=sr)
+                  else:
+                      voc_clean = enh
+                  print(f"DFN applied ({len(voc_clean)/sr:.1f}s)")
+              except Exception as e:
+                  print(f"DFN failed ({e}), using raw vocals")
+                  voc_clean = voc
+          else:
+              voc_clean = voc
+
+          # VAD gate at 16k
+          voc16 = librosa.resample(voc_clean.astype(np.float32), orig_sr=sr, target_sr=16000) if sr != 16000 else voc_clean.astype(np.float32)
+          vad = webrtcvad.Vad(VAD_AGG)
+          int16 = (voc16 * 32767).astype(np.int16).tobytes()
+          fb = int(16000 * 0.030) * 2
+          mask16 = np.zeros(len(voc16), dtype=bool)
+          for i in range(0, len(int16) - fb, fb):
+              try:
+                  if vad.is_speech(int16[i:i+fb], 16000):
+                      s = i // 2
+                      mask16[s:s + int(16000 * 0.03)] = True
+              except Exception: pass
+
+          speech_pct = 100 * mask16.mean()
+          print(f"VAD speech: {speech_pct:.1f}%")
+
+          # Map mask to original sr
+          if sr != 16000:
+              ratio = sr / 16000
+              idx = np.clip((np.arange(len(voc_clean)) / ratio).astype(int), 0, len(mask16)-1)
+              mask = mask16[idx]
+          else:
+              mask = mask16
+
+          alpha = uniform_filter1d(mask.astype(float), size=int(sr * 0.1))
+          alpha = np.clip(alpha, 0, 1)
+
+          dialogue = voc_clean * alpha
+
+          peak = np.max(np.abs(dialogue))
+          if peak > 0.99: dialogue = dialogue / peak * 0.99
+
+          sf.write("output/dialogue.wav", dialogue, sr)
+          print(f"✅ output/dialogue.wav ({len(dialogue)/sr:.1f}s)")
+          PYEOF
+
+      - name: SFX path — YAMNet mask (keep non-music, non-speech)
+        env: { INS: "${{ steps.loc.outputs.ins }}" }
+        run: |
+          python - <<'PYEOF'
+          import os, numpy as np, soundfile as sf, librosa, csv
+          from pathlib import Path
+          import tensorflow as tf
+          import tensorflow_hub as hub
+
+          THRESH = float(os.environ.get("SFX_THRESH", "0.5"))
+          src = os.environ["INS"]
+          print(f"Loading: {src}")
+          inst, sr = sf.read(src)
+          if inst.ndim > 1: inst = inst.mean(axis=1)
+          print(f"  {len(inst)/sr:.1f}s @ {sr}Hz")
+
+          # Load YAMNet
+          print("Loading YAMNet...")
+          model = hub.load("https://tfhub.dev/google/yamnet/1")
+          # Find Music and Speech class indices
+          class_map_path = model.class_map_path().numpy().decode("utf-8")
+          names = {}
+          with open(class_map_path) as f:
+              for row in csv.DictReader(f):
+                  names[int(row["index"])] = row["display_name"]
+
+          music_idx = next((i for i, n in names.items() if n == "Music"), None)
+          speech_idx = next((i for i, n in names.items() if n == "Speech"), None)
+          print(f"Music idx: {music_idx}, Speech idx: {speech_idx}")
+
+          # Resample to 16k for YAMNet
+          inst16 = librosa.resample(inst.astype(np.float32), orig_sr=sr, target_sr=16000) if sr != 16000 else inst.astype(np.float32)
+
+          # Chunked processing (60s per chunk)
+          CHUNK_S = 60
+          chunk_samples = CHUNK_S * 16000
+          all_scores = []
+          for start in range(0, len(inst16), chunk_samples):
+              chunk = inst16[start:start+chunk_samples]
+              if len(chunk) < 2048:
+                  continue
+              scores, _, _ = model(chunk)
+              all_scores.append(scores.numpy())
+          scores = np.concatenate(all_scores, axis=0)
+          print(f"YAMNet scores: {scores.shape}")
+
+          # Frame mask
+          if music_idx is not None:
+              music_prob = scores[:, music_idx]
+          else:
+              music_prob = np.zeros(len(scores))
+
+          if speech_idx is not None:
+              speech_prob = scores[:, speech_idx]
+          else:
+              speech_prob = np.zeros(len(scores))
+
+          # Keep frames: low music AND low speech
+          keep = (music_prob < THRESH) & (speech_prob < 0.3)
+          from scipy.ndimage import median_filter
+          keep = median_filter(keep.astype(int), size=3).astype(bool)
+
+          keep_pct = 100 * keep.mean()
+          print(f"Kept frames: {keep_pct:.1f}% (music={music_prob.mean():.2f}, speech={speech_prob.mean():.2f})")
+
+          # Convert to sample mask
+          frame_len_16k = len(inst16) / len(scores)
+          mask16 = np.zeros(len(inst16), dtype=bool)
+          for i, k in enumerate(keep):
+              s = int(i * frame_len_16k)
+              e = int((i + 1) * frame_len_16k)
+              if e > len(mask16): e = len(mask16)
+              mask16[s:e] = k
+
+          # Map back to original sr
+          if sr != 16000:
+              ratio = sr / 16000
+              idx = np.clip((np.arange(len(inst)) / ratio).astype(int), 0, len(mask16) - 1)
+              mask = mask16[idx]
+          else:
+              mask = mask16
+
+          from scipy.ndimage import uniform_filter1d
+          alpha = uniform_filter1d(mask.astype(float), size=int(sr * 0.1))
+          alpha = np.clip(alpha, 0, 1)
+
+          sfx = inst * alpha
+
+          peak = np.max(np.abs(sfx))
+          if peak > 0.99: sfx = sfx / peak * 0.99
+
+          sf.write("output/sfx.wav", sfx, sr)
+          print(f"✅ output/sfx.wav ({len(sfx)/sr:.1f}s)")
+
+          # Also save music (discarded)
+          music = inst * (1 - alpha)
+          sf.write("output/music_discarded.wav", music, sr)
+          print(f"   output/music_discarded.wav ({len(music)/sr:.1f}s)")
+          PYEOF
+
+      - name: Combined (dialogue + sfx, optional)
+        if: env.ADD_COMBINED == 'true'
+        run: |
           python - <<'PYEOF'
           import numpy as np, soundfile as sf
           from pathlib import Path
-          base = None
-          for p in Path("output/demucs_pass").rglob("*.wav"):
-              if p.stem in ("vocals","drums","bass","other","guitar","piano"):
-                  base = p.parent; break
-          if base is None:
-              print("no demucs output"); raise SystemExit(0)
-          parts, sr0 = [], None
-          for name in ("vocals","drums","bass"):
-              f = base / f"{name}.wav"
-              if not f.exists(): continue
-              a, sr = sf.read(str(f))
-              if a.ndim > 1: a = a.mean(axis=1)
-              if sr0 is None: sr0 = sr
-              parts.append(a)
-          if not parts:
-              print("no stems"); raise SystemExit(0)
-          n = min(len(p) for p in parts)
-          mixed = sum(p[:n] for p in parts)
-          peak = np.max(np.abs(mixed))
-          if peak > 0.99: mixed = mixed / peak * 0.99
-          sf.write("output/vocals_no_ney.wav", mixed, sr0)
-          print("Wrote output/vocals_no_ney.wav")
+          if not (Path("output/dialogue.wav").exists() and Path("output/sfx.wav").exists()):
+              print("skipping combined")
+              raise SystemExit(0)
+          d, sr = sf.read("output/dialogue.wav")
+          s, sr2 = sf.read("output/sfx.wav")
+          if d.ndim > 1: d = d.mean(axis=1)
+          if s.ndim > 1: s = s.mean(axis=1)
+          n = min(len(d), len(s))
+          combined = d[:n] + s[:n]
+          peak = np.max(np.abs(combined))
+          if peak > 0.99: combined = combined / peak * 0.99
+          sf.write("output/combined.wav", combined, sr)
+          print(f"✅ output/combined.wav ({len(combined)/sr:.1f}s)")
           PYEOF
 
-          if [ -f output/vocals_no_ney.wav ]; then
-            echo "voc_path=output/vocals_no_ney.wav" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Encode to Opus 14k
+      - name: Encode all to Opus 14k
         run: |
-          VOC="${{ steps.stem.outputs.voc_path }}"
-          echo "Encoding: $VOC"
-          ffmpeg -y -i "$VOC" \
-            -c:a libopus -b:a 14k -vbr on -compression_level 10 \
-            -application voip \
-            "output/${OUTPUT_NAME}"
-          ls -lh "output/${OUTPUT_NAME}"
+          for STEM in dialogue sfx combined; do
+            if [ -f "output/${STEM}.wav" ]; then
+              ffmpeg -y -i "output/${STEM}.wav" -c:a libopus -b:a 14k -vbr on \
+                -compression_level 10 -application voip "output/${BASE}_${STEM}_14k.opus"
+              echo "=== ${STEM} ==="
+              ls -lh "output/${BASE}_${STEM}_14k.opus"
+            fi
+          done
 
       - name: Upload to Telegram
         env:
@@ -166,44 +295,48 @@ jobs:
           TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
         run: |
           python - <<'EOF'
-          import asyncio, os, random, time
+          import asyncio, os, random
           from telethon import TelegramClient
           from telethon.sessions import StringSession
           from telethon.tl.functions.upload import SaveBigFilePartRequest
           from telethon.tl.types import InputFileBig
 
-          async def upload_manual(client, path, workers=6, part_size_kb=512):
-              size = os.path.getsize(path)
-              part_size = part_size_kb * 1024
-              parts_total = (size + part_size - 1) // part_size
-              file_id = random.getrandbits(63)
+          async def upload_manual(client, path, workers=6):
+              size = os.path.getsize(path); ps = 512*1024
+              parts = (size + ps - 1) // ps; fid = random.getrandbits(63)
               sem = asyncio.Semaphore(workers)
-              with open(path, "rb") as f: content = f.read()
-              async def part(idx):
-                  s = idx * part_size
-                  e = min(s + part_size, size)
+              with open(path, "rb") as f: c = f.read()
+              async def pt(i):
+                  s = i*ps; e = min(s+ps, size)
                   async with sem:
-                      await client(SaveBigFilePartRequest(
-                          file_id=file_id, file_part=idx,
-                          file_total_parts=parts_total, bytes=content[s:e],
-                      ))
-              await asyncio.gather(*[part(i) for i in range(parts_total)])
-              return InputFileBig(id=file_id, parts=parts_total, name=os.path.basename(path))
+                      await client(SaveBigFilePartRequest(fid, i, parts, c[s:e]))
+              await asyncio.gather(*[pt(i) for i in range(parts)])
+              return InputFileBig(id=fid, parts=parts, name=os.path.basename(path))
 
           async def main():
               client = TelegramClient(
                   StringSession(os.environ["TG_SESSION"].strip()),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"],
-              )
+                  int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"])
               await client.connect()
-              channel = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
-              out = f"output/{os.environ['OUTPUT_NAME']}"
-              size = os.path.getsize(out)
-              fid = await upload_manual(client, out, workers=6)
-              await client.send_file(channel, fid,
-                  caption=f"🎵 {os.environ['OUTPUT_NAME']}\n📦 {size/1024:.1f} KB\n🤖 {os.environ.get('USED_MODEL','unknown')}")
-              print("✅ Sent")
+              ch = await client.get_entity(int(os.environ["TG_CHANNEL_ID"]))
+              base = os.environ["BASE"]
+
+              for stem in ["dialogue", "sfx", "combined"]:
+                  fname = f"{base}_{stem}_14k.opus"
+                  path = f"output/{fname}"
+                  if not os.path.exists(path): continue
+                  sz = os.path.getsize(path)
+                  print(f"Uploading {fname} ({sz/1024:.1f} KB)")
+                  fid = await upload_manual(client, path)
+                  icons = {"dialogue": "🎙", "sfx": "🎬", "combined": "🎞"}
+                  await client.send_file(ch, fid,
+                      caption=f"{icons[stem]} {fname}\n"
+                              f"📦 {sz/1024:.1f} KB\n"
+                              f"🎧 Opus 14k voice\n"
+                              f"🤖 UVR {os.environ.get('USED_MODEL','?')}")
+                  await asyncio.sleep(2)
+
+              print("✅ All sent")
               await client.disconnect()
 
           asyncio.run(main())
@@ -211,6 +344,4 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: uvr-clean-result
-          path: output/
+        with: { name: two-path-result, path: output/ }
